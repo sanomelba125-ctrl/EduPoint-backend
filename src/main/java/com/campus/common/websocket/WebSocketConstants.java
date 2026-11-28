@@ -29,6 +29,10 @@ public final class WebSocketConstants {
      */
     public static final String PROTOCOL_MARKER = "satoken";
 
+    /** 应用层心跳探针与应答文本报文（客户端每 30 秒发送 ping，服务端静默回 pong） */
+    public static final String HEARTBEAT_PING = "ping";
+    public static final String HEARTBEAT_PONG = "pong";
+
     private WebSocketConstants() {
     }
 }

@@ -130,4 +130,21 @@ class WebSocketServerTest {
         WebSocketClusterBridge.publishBroadcastMessage("admin", "全服广播测试");
         verify(topic, times(2)).publish(any(WebSocketClusterBridge.ClusterMessage.class));
     }
+
+    @Test
+    @DisplayName("应用层心跳：收到 ping 时静默回复 pong")
+    void onMessage_shouldReplyPongWhenReceivingPing() throws Exception {
+        Session session = mock(Session.class);
+        RemoteEndpoint.Basic basic = mock(RemoteEndpoint.Basic.class);
+        when(session.isOpen()).thenReturn(true);
+        when(session.getBasicRemote()).thenReturn(basic);
+
+        WebSocketServer server = new WebSocketServer();
+        server.onOpen(session, "admin", "1");
+        reset(basic);
+
+        server.onMessage("ping", session);
+
+        verify(basic, times(1)).sendText(WebSocketConstants.HEARTBEAT_PONG);
+    }
 }

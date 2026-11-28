@@ -110,6 +110,15 @@ public class WebSocketServer {
      */
     @OnMessage
     public void onMessage(String message, Session session) {
+        if (message != null && WebSocketConstants.HEARTBEAT_PING.equalsIgnoreCase(message.trim())) {
+            try {
+                sendMessage(WebSocketConstants.HEARTBEAT_PONG);
+                log.debug("响应用户心跳: key={}", buildKey(userType, userId));
+            } catch (IOException e) {
+                log.warn("响应用户心跳异常: key={}, error={}", buildKey(userType, userId), e.getMessage());
+            }
+            return;
+        }
         log.info("收到用户消息: {}, 报文: {}", userId, message);
     }
 
