@@ -149,7 +149,41 @@ public class StudentActivityServiceImpl extends ServiceImpl<StudentActivityMappe
             if (waiting != null && Objects.equals(waiting.getStatus(), ActivityWaitlistStatus.WAITING.getCode())) {
                 throw new BusinessException(ResultCode.BAD_REQUEST.getCode(), "您已在候补队列中");
             }
-            ReserveResult reservation = reserveParticipant(a);
+
+            // P2-4: 若开启候补且已有候补等待者，优先触发递补，杜绝外部直接报名抢占候补名额
+            boolean hasWaiting = false;
+            if (Objects.equals(a.getWaitlistEnabled(), 1)) {
+                Long waitingCount = waitlistMapper.selectCount(new LambdaQueryWrapper<ActivityWaitlist>()
+                        .eq(ActivityWaitlist::getActivityId, aid)
+                        .eq(ActivityWaitlist::getStatus, ActivityWaitlistStatus.WAITING.getCode())
+                        .eq(ActivityWaitlist::getDeleted, 0));
+                if (waitingCount != null && waitingCount > 0) {
+                    promote(aid);
+                    Long remaining = waitlistMapper.selectCount(new LambdaQueryWrapper<ActivityWaitlist>()
+                            .eq(ActivityWaitlist::getActivityId, aid)
+                            .eq(ActivityWaitlist::getStatus, ActivityWaitlistStatus.WAITING.getCode())
+                            .eq(ActivityWaitlist::getDeleted, 0));
+                    hasWaiting = remaining != null && remaining > 0;
+                }
+            }
+
+            ReserveResult reservation;
+            if (hasWaiting) {
+                Activity latest = activityMapper.selectOne(new LambdaQueryWrapper<Activity>()
+                        .eq(Activity::getId, aid)
+                        .last("FOR UPDATE"));
+                if (latest == null) {
+                    latest = activityMapper.selectById(aid);
+                }
+                Activity act = latest != null ? latest : a;
+                if (!isActivityOpenForSignup(act)) {
+                    reservation = new ReserveResult(ReserveOutcome.CLOSED, act);
+                } else {
+                    reservation = new ReserveResult(ReserveOutcome.FULL, act);
+                }
+            } else {
+                reservation = reserveParticipant(a);
+            }
             if (reservation.outcome() == ReserveOutcome.SUCCESS) {
                 StudentActivity rec = old == null ? new StudentActivity() : old;
                 rec.setStudentId(sid);
@@ -241,85 +275,124 @@ public class StudentActivityServiceImpl extends ServiceImpl<StudentActivityMappe
                     .eq(ActivityWaitlist::getDeleted, 0));
             if (w != null) {
                 w.setStatusEnum(ActivityWaitlistStatus.CANCELLED);
-                waitlistMapper.updateById(w);
-                refreshActivityCacheAfterCommit(activityId);
-                return "已退出候补队列";
+                int updated = waitlistMapper.updateById(w);
+                if (updated > 0) {
+                    refreshActivityCacheAfterCommit(activityId);
+                    return "已退出候补队列";
+                }
+                throw new BusinessException(ResultCode.BAD_REQUEST.getCode(), "未找到有效报名记录");
             }
             throw new BusinessException(ResultCode.BAD_REQUEST.getCode(), "未找到有效报名记录");
         }));
     }
 
+    @Override
+    public void promoteWaitlist(Long activityId) {
+        promote(activityId);
+        refreshActivityCacheAfterCommit(activityId);
+    }
+
     private void promote(Long aid) {
         withLock("activity:waitlist:promote:" + aid, () -> {
-            ActivityWaitlist w = waitlistMapper.selectOne(new LambdaQueryWrapper<ActivityWaitlist>()
-                    .eq(ActivityWaitlist::getActivityId, aid)
-                    .eq(ActivityWaitlist::getStatus, ActivityWaitlistStatus.WAITING.getCode())
-                    .orderByAsc(ActivityWaitlist::getQueueNumber)
-                    .last("LIMIT 1"));
-            Activity activity = activityMapper.selectById(aid);
-            if (w == null || activity == null) {
-                return null;
-            }
-
-            // P2-11: 候补转正时先做时间冲突校验，冲突者直接取消并递补下一位。
-            // 必须在 reserveParticipant 之前判断：先占名额再发现冲突会把 participant_count
-            // 永久多加 1，且没有任何报名记录来释放它。
-            if (activity.getStartTime() != null && activity.getEndTime() != null) {
-                List<Activity> enrolled = baseMapper.selectActiveEnrolledActivities(w.getStudentId(), aid);
-                boolean hasConflict = false;
-                if (enrolled != null) {
-                    for (Activity other : enrolled) {
-                        if (other.getStartTime() != null && other.getEndTime() != null) {
-                            if (activity.getStartTime().isBefore(other.getEndTime()) && activity.getEndTime().isAfter(other.getStartTime())) {
-                                hasConflict = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (hasConflict) {
-                    log.info("候补转正检测到时间重叠冲突，自动跳过该候选人并顺延递补: studentId={}, activityId={}", w.getStudentId(), aid);
-                    w.setStatusEnum(ActivityWaitlistStatus.CANCELLED);
-                    waitlistMapper.updateById(w);
-                    promote(aid);
+            while (true) {
+                // P1-1: 候补队首查询必须当前读加锁 (FOR UPDATE)，杜绝 RR 快照读重复递补同一人
+                ActivityWaitlist w = waitlistMapper.selectOne(new LambdaQueryWrapper<ActivityWaitlist>()
+                        .eq(ActivityWaitlist::getActivityId, aid)
+                        .eq(ActivityWaitlist::getStatus, ActivityWaitlistStatus.WAITING.getCode())
+                        .eq(ActivityWaitlist::getDeleted, 0)
+                        .orderByAsc(ActivityWaitlist::getQueueNumber)
+                        .last("LIMIT 1 FOR UPDATE"));
+                Activity activity = activityMapper.selectById(aid);
+                if (w == null || activity == null || !Objects.equals(w.getStatus(), ActivityWaitlistStatus.WAITING.getCode())) {
                     return null;
                 }
-            }
 
-            ReserveResult reservation = reserveParticipant(activity);
-            if (reservation.outcome() != ReserveOutcome.SUCCESS) {
-                // 名额仍被别人抢占或活动已结束：候选人继续留在队首，等下一次释放再递补。
-                log.info("候补转正暂未获得名额，保留队首等待下次递补: studentId={}, activityId={}, outcome={}",
-                        w.getStudentId(), aid, reservation.outcome());
-                return null;
-            }
+                // P2-3: 递补时安全获取候选人学生锁，防止与候选人正在进行的报名/取消产生并发冲突与死锁
+                RLock studentLock = redissonClient.getLock("student:signup:" + w.getStudentId());
+                boolean locked = false;
+                try {
+                    locked = studentLock.tryLock(500, TimeUnit.MILLISECONDS);
+                    if (!locked) {
+                        log.warn("候补候选人正处于并发操作中，暂保留候补队首待下次递补: studentId={}, activityId={}", w.getStudentId(), aid);
+                        return null;
+                    }
 
-            StudentActivity rec = getOne(new LambdaQueryWrapper<StudentActivity>()
-                    .eq(StudentActivity::getStudentId, w.getStudentId())
-                    .eq(StudentActivity::getActivityId, aid), false);
-            if (rec == null) {
-                rec = new StudentActivity();
-            }
-            rec.setStudentId(w.getStudentId());
-            rec.setActivityId(aid);
-            rec.setSignupTime(LocalDateTime.now());
-            rec.setStatusEnum(StudentActivityStatus.REGISTERED);
-            rec.setPointsAwarded(0);
-            rec.setDeleted(0);
-            if (rec.getId() == null) {
-                save(rec);
-            } else {
-                updateById(rec);
-            }
-            w.setStatusEnum(ActivityWaitlistStatus.PROMOTED);
-            w.setPromotedTime(LocalDateTime.now());
-            waitlistMapper.updateById(w);
+                    // P2-11: 候补转正时先做时间冲突校验，冲突者直接取消并递补下一位。
+                    // 必须在 reserveParticipant 之前判断：先占名额再发现冲突会把 participant_count
+                    // 永久多加 1，且没有任何报名记录来释放它。
+                    if (activity.getStartTime() != null && activity.getEndTime() != null) {
+                        List<Activity> enrolled = baseMapper.selectActiveEnrolledActivities(w.getStudentId(), aid);
+                        boolean hasConflict = false;
+                        if (enrolled != null) {
+                            for (Activity other : enrolled) {
+                                if (other.getStartTime() != null && other.getEndTime() != null) {
+                                    if (activity.getStartTime().isBefore(other.getEndTime()) && activity.getEndTime().isAfter(other.getStartTime())) {
+                                        hasConflict = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (hasConflict) {
+                            log.info("候补转正检测到时间重叠冲突，自动跳过该候选人并顺延递补: studentId={}, activityId={}", w.getStudentId(), aid);
+                            w.setStatusEnum(ActivityWaitlistStatus.CANCELLED);
+                            waitlistMapper.updateById(w);
+                            continue;
+                        }
+                    }
 
-            // P2-10: 候补转正即时触达闭环，事务提交后触发系统通知与 WebSocket 强提醒
-            final Long promotedStudentId = w.getStudentId();
-            final String actTitle = activity.getTitle();
-            com.campus.common.tx.AfterCommitExecutor.run(() -> notifyWaitlistPromoted(promotedStudentId, aid, actTitle));
-            return null;
+                    ReserveResult reservation = reserveParticipant(activity);
+                    if (reservation.outcome() != ReserveOutcome.SUCCESS) {
+                        // 名额仍被别人抢占或活动已结束：候选人继续留在队首，等下一次释放再递补。
+                        log.info("候补转正暂未获得名额，保留队首等待下次递补: studentId={}, activityId={}, outcome={}",
+                                w.getStudentId(), aid, reservation.outcome());
+                        return null;
+                    }
+
+                    // P1-2: 退出候补与取消报名递补并发 CAS 守卫更新，防并发覆盖
+                    w.setStatusEnum(ActivityWaitlistStatus.PROMOTED);
+                    w.setPromotedTime(LocalDateTime.now());
+                    int updated = waitlistMapper.updateById(w);
+                    if (updated == 0) {
+                        log.warn("候补候选人状态已被并发修改，放弃本次递补并回退名额: studentId={}, waitlistId={}", w.getStudentId(), w.getId());
+                        activityMapper.decrementParticipant(aid);
+                        continue;
+                    }
+
+                    // P1-1: 正式报名记录锁定当前读
+                    StudentActivity rec = getOne(new LambdaQueryWrapper<StudentActivity>()
+                            .eq(StudentActivity::getStudentId, w.getStudentId())
+                            .eq(StudentActivity::getActivityId, aid)
+                            .last("LIMIT 1 FOR UPDATE"), false);
+                    if (rec == null) {
+                        rec = new StudentActivity();
+                    }
+                    rec.setStudentId(w.getStudentId());
+                    rec.setActivityId(aid);
+                    rec.setSignupTime(LocalDateTime.now());
+                    rec.setStatusEnum(StudentActivityStatus.REGISTERED);
+                    rec.setPointsAwarded(0);
+                    rec.setDeleted(0);
+                    if (rec.getId() == null) {
+                        save(rec);
+                    } else {
+                        updateById(rec);
+                    }
+
+                    // P2-10: 候补转正即时触达闭环，事务提交后触发系统通知与 WebSocket 强提醒
+                    final Long promotedStudentId = w.getStudentId();
+                    final String actTitle = activity.getTitle();
+                    com.campus.common.tx.AfterCommitExecutor.run(() -> notifyWaitlistPromoted(promotedStudentId, aid, actTitle));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    log.warn("获取候补学生锁被中断: studentId={}", w.getStudentId(), e);
+                    return null;
+                } finally {
+                    if (locked && studentLock.isHeldByCurrentThread()) {
+                        studentLock.unlock();
+                    }
+                }
+            }
         });
     }
 

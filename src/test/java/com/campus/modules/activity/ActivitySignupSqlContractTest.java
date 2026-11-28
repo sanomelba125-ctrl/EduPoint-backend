@@ -76,4 +76,18 @@ class ActivitySignupSqlContractTest {
         assertTrue(sql.contains("for update"),
                 "普通 COUNT 使用事务旧快照，会让并发入队者都显示第 1 位");
     }
+
+    @Test
+    @DisplayName("候补状态更新必须包含 CAS 状态守卫（status = 1），防止退出候补与递补并发覆盖")
+    void waitlistUpdateMustEnforceCasGuard() throws Exception {
+        String sql = ActivityWaitlistMapper.class
+                .getMethod("updateById", com.campus.modules.activity.entity.ActivityWaitlist.class)
+                .getAnnotation(Update.class)
+                .value()[0].toLowerCase();
+
+        assertTrue(sql.contains("status = 1"), "必须校验当前数据库状态为候补中(1)才允许流转");
+        assertTrue(sql.contains("where id = #{id}"), "必须基于主键条件更新");
+        assertTrue(sql.contains("deleted = 0"), "只允许更新未删除记录");
+        assertTrue(sql.contains("wait_time = coalesce(#{waittime}, wait_time)"), "重新候补时必须更新候补时间戳");
+    }
 }

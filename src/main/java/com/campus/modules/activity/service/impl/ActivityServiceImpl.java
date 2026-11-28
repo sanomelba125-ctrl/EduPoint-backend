@@ -14,6 +14,7 @@ import com.campus.modules.activity.entity.ActivityWaitlist;
 import com.campus.modules.activity.entity.Activity;
 import com.campus.modules.activity.entity.ActivityCheckinCode;
 import com.campus.modules.activity.enums.ActivityCheckinCodeStatus;
+import com.campus.modules.activity.enums.ActivityStatus;
 import com.campus.modules.activity.mapper.ActivityMapper;
 import com.campus.modules.activity.mapper.ActivityWaitlistMapper;
 import com.campus.modules.activity.mapper.StudentActivityMapper;
@@ -21,6 +22,7 @@ import com.campus.modules.activity.entity.StudentActivity;
 import com.campus.modules.activity.service.ActivityCheckinCodeService;
 import com.campus.modules.activity.service.ActivityCacheService;
 import com.campus.modules.activity.service.ActivityService;
+import com.campus.modules.activity.service.StudentActivityService;
 import com.campus.common.util.QrCodeUtil;
 import jakarta.annotation.Resource;
 import org.springframework.stereotype.Service;
@@ -60,6 +62,10 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
     @Resource
     private ActivityWaitlistMapper activityWaitlistMapper;
 
+    @Resource
+    @org.springframework.context.annotation.Lazy
+    private StudentActivityService studentActivityService;
+
     @Override
     public Activity create(ActivitySaveDTO dto) {
         Long adminId = requireAdminId();
@@ -89,6 +95,7 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
         if (activity == null || Objects.equals(activity.getDeleted(), 1)) {
             throw new BusinessException(ResultCode.NOT_FOUND.getCode(), "活动不存在");
         }
+        Integer oldLimit = activity.getRegistrationLimit();
         copy(dto, activity);
         if (!Objects.equals(activity.getStatus(), com.campus.modules.activity.enums.ActivityStatus.CLOSED.getCode())) {
             activity.setStatusEnum(resolveStatus(dto.getStartTime(), dto.getEndTime()));
@@ -96,6 +103,20 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
         activity.setUpdatedBy(adminId);
         updateById(activity);
         activityCacheService.evict(activity.getId());
+
+        // P2-4: 管理员活动扩容后，若开启了候补队列且有新扩容名额，自动触发候补转正递补
+        Integer newLimit = activity.getRegistrationLimit();
+        Integer currentCount = activity.getParticipantCount() == null ? 0 : activity.getParticipantCount();
+        boolean capacityAvailable = (newLimit == null || newLimit == 0)
+                || (oldLimit != null && oldLimit > 0 && newLimit > oldLimit)
+                || (newLimit > currentCount);
+        boolean isOpen = Objects.equals(activity.getStatus(), ActivityStatus.NOT_STARTED.getCode())
+                || Objects.equals(activity.getStatus(), ActivityStatus.IN_PROGRESS.getCode());
+        if (capacityAvailable && isOpen && Objects.equals(activity.getWaitlistEnabled(), 1)) {
+            if (studentActivityService != null) {
+                studentActivityService.promoteWaitlist(activity.getId());
+            }
+        }
         return activity;
     }
 

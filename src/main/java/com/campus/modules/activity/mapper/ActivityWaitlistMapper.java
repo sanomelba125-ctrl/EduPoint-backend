@@ -5,9 +5,22 @@ import com.campus.modules.activity.entity.ActivityWaitlist;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
 
 @Mapper
 public interface ActivityWaitlistMapper extends BaseMapper<ActivityWaitlist> {
+
+    /**
+     * 条件 CAS 更新候补记录（防止退出候补与递补转正并发覆盖）。
+     * 仅当数据库当前为候补中 (status=1) 时才允许流转为已递补(2)或主动取消(3)；
+     * 重新候补时(#{status}=1)允许激活旧记录。
+     */
+    @Override
+    @Update("UPDATE activity_waitlist SET status = #{status}, promoted_time = #{promotedTime}, " +
+            "wait_time = COALESCE(#{waitTime}, wait_time), " +
+            "queue_number = COALESCE(#{queueNumber}, queue_number), update_time = NOW() " +
+            "WHERE id = #{id} AND deleted = 0 AND (status = 1 OR #{status} = 1)")
+    int updateById(ActivityWaitlist entity);
 
     /**
      * 锁定读取当前活动候补队列的队尾序号。

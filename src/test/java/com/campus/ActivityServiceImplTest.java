@@ -54,6 +54,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -89,6 +90,8 @@ class ActivityServiceImplTest {
     private StudentActivityMapper studentActivityMapper;
     @Mock
     private ActivityWaitlistMapper activityWaitlistMapper;
+    @Mock
+    private com.campus.modules.activity.service.StudentActivityService studentActivityService;
 
     private AutoCloseable mocks;
     private MockedStatic<AuthUtil> authUtil;
@@ -134,6 +137,7 @@ class ActivityServiceImplTest {
         ReflectionTestUtils.setField(service, "activityCacheService", activityCacheService);
         ReflectionTestUtils.setField(service, "studentActivityMapper", studentActivityMapper);
         ReflectionTestUtils.setField(service, "activityWaitlistMapper", activityWaitlistMapper);
+        ReflectionTestUtils.setField(service, "studentActivityService", studentActivityService);
     }
 
     @AfterEach
@@ -342,6 +346,72 @@ class ActivityServiceImplTest {
         Activity result = service.update(dto);
 
         assertEquals(1, result.getStatus());
+    }
+
+    @Test
+    @DisplayName("修改活动：扩容开启候补的活动应自动触发候补递补 (P2-4)")
+    void update_shouldTriggerWaitlistPromotionWhenCapacityExpanded() {
+        authUtil.when(AuthUtil::requireAdminId).thenReturn(ADMIN_ID);
+        ActivitySaveDTO dto = baseDto();
+        dto.setId(9L);
+        dto.setRegistrationLimit(20);
+        dto.setWaitlistEnabled(1);
+
+        Activity existing = activity(9L, 1, 0);
+        existing.setRegistrationLimit(10);
+        existing.setParticipantCount(10);
+        existing.setWaitlistEnabled(1);
+
+        when(activityMapper.selectById(9L)).thenReturn(existing);
+        when(activityMapper.updateById(any(Activity.class))).thenReturn(1);
+
+        service.update(dto);
+
+        verify(studentActivityService).promoteWaitlist(9L);
+    }
+
+    @Test
+    @DisplayName("修改活动：扩容未开启候补的活动不应触发候补递补")
+    void update_shouldNotTriggerWaitlistPromotionWhenWaitlistDisabled() {
+        authUtil.when(AuthUtil::requireAdminId).thenReturn(ADMIN_ID);
+        ActivitySaveDTO dto = baseDto();
+        dto.setId(9L);
+        dto.setRegistrationLimit(20);
+        dto.setWaitlistEnabled(0);
+
+        Activity existing = activity(9L, 1, 0);
+        existing.setRegistrationLimit(10);
+        existing.setParticipantCount(10);
+        existing.setWaitlistEnabled(0);
+
+        when(activityMapper.selectById(9L)).thenReturn(existing);
+        when(activityMapper.updateById(any(Activity.class))).thenReturn(1);
+
+        service.update(dto);
+
+        verify(studentActivityService, never()).promoteWaitlist(anyLong());
+    }
+
+    @Test
+    @DisplayName("修改活动：活动已归档(CLOSED)时扩容不应触发候补递补")
+    void update_shouldNotTriggerWaitlistPromotionWhenActivityClosed() {
+        authUtil.when(AuthUtil::requireAdminId).thenReturn(ADMIN_ID);
+        ActivitySaveDTO dto = baseDto();
+        dto.setId(9L);
+        dto.setRegistrationLimit(20);
+        dto.setWaitlistEnabled(1);
+
+        Activity existing = activity(9L, 3, 0); // CLOSED
+        existing.setRegistrationLimit(10);
+        existing.setParticipantCount(10);
+        existing.setWaitlistEnabled(1);
+
+        when(activityMapper.selectById(9L)).thenReturn(existing);
+        when(activityMapper.updateById(any(Activity.class))).thenReturn(1);
+
+        service.update(dto);
+
+        verify(studentActivityService, never()).promoteWaitlist(anyLong());
     }
 
     @Test
