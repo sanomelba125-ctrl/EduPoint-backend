@@ -3,6 +3,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.campus.common.exception.BusinessException;
+import com.campus.modules.mall.task.OutboxRetryScheduler;
 import com.campus.common.result.ResultCode;
 import com.campus.common.util.QrCodeUtil;
 import com.campus.config.MallPickupProperties;
@@ -618,7 +619,8 @@ public class StudentGiftServiceImpl extends ServiceImpl<StudentGiftMapper, Stude
             try {
                 String stuTitle = "📢 礼品兑换订单已被管理员取消";
                 String reason = StringUtils.hasText(dto.getCancelReason()) ? "原因：" + dto.getCancelReason() : "如有疑问请联系学工管理员。";
-                String refundTxt = refund ? String.format("，消耗的 %d 积分已全额退还您的账户", order.getPointsCost()) : "";
+                boolean actuallyRefunded = order.getRefundPointsStatus() != null && order.getRefundPointsStatus() == 1;
+                String refundTxt = actuallyRefunded ? String.format("，消耗的 %d 积分已全额退还您的账户", order.getPointsCost()) : "";
                 String stuContent = String.format("您的礼品订单【%s】已被管理员取消%s。%s", order.getOrderNo(), refundTxt, reason);
                 sysNoticeService.createAndSendNotice(2, order.getStudentId(), "gift_cancel", stuTitle, stuContent, order.getId());
             } catch (Exception e) {
@@ -634,13 +636,26 @@ public class StudentGiftServiceImpl extends ServiceImpl<StudentGiftMapper, Stude
      * @return true 表示本次调用真正完成了状态流转；false 表示订单已被并发操作流转，未执行任何副作用
      */
     private boolean doCancelOrder(StudentGift order, String cancelReason, boolean refund, Long operatorId) {
+        Student student = null;
+        if (refund) {
+            // 退分前先检查学生是否有效（已注销/不存在的学生不退分，避免退分状态假成功以及 null 拆箱 NPE）(P3)
+            student = studentMapper.selectById(order.getStudentId());
+            if (student == null || (student.getDeleted() != null && student.getDeleted() == 1)) {
+                log.warn("[取消订单/退分告警] 学生不存在或已被注销，跳过退分及台账，退分状态记为 0: studentId={}, orderId={}, orderNo={}, pointsCost={}",
+                        order.getStudentId(), order.getId(), order.getOrderNo(), order.getPointsCost());
+                refund = false;
+            }
+        }
+
         String reason = cancelReason != null ? cancelReason : "管理员审核驳回取消";
-        int changed = this.baseMapper.cancelOrderWithStatusGuard(order.getId(), OrderStatus.PENDING.getCode(), refund ? 1 : 0,
+        int refundStatus = refund ? 1 : 0;
+        int changed = this.baseMapper.cancelOrderWithStatusGuard(order.getId(), OrderStatus.PENDING.getCode(), refundStatus,
                 LocalDateTime.now(), reason, operatorId);
         if (changed == 0) {
             log.warn("订单状态已被并发操作流转，本次取消未生效: orderId={}, orderNo={}", order.getId(), order.getOrderNo());
             return false;
         }
+        order.setRefundPointsStatus(refundStatus);
 
         // 1. 原路恢复礼品可用库存并检查受影响行数（防静默失败）
         int stockRows = giftMapper.increaseStock(order.getGiftId(), order.getQuantity());
@@ -649,33 +664,38 @@ public class StudentGiftServiceImpl extends ServiceImpl<StudentGiftMapper, Stude
                     order.getId(), order.getOrderNo(), order.getGiftId(), order.getQuantity());
         } else {
             // MySQL 加回去只完成了一半：秒杀入口读的是 Redis 的可用库存，
-            // 不同步回补就会变成「MySQL 有、Redis 没有」的永久死库存（2026-10-29 P0-1）。
+            // 为防止提交后崩溃或网络闪断丢失回补（对账只下修不上修），在事务内持久化 Outbox 消息兜底 (P1)
+            if (localMessageService != null) {
+                Map<String, Object> payload = new HashMap<>();
+                payload.put("giftId", order.getGiftId());
+                payload.put("quantity", order.getQuantity());
+                localMessageService.savePendingMessage(
+                        "cancel:" + order.getId(),
+                        OutboxRetryScheduler.BIZ_STOCK_COMPENSATE,
+                        String.valueOf(order.getId()),
+                        payload,
+                        MDC.get("traceId")
+                );
+            }
             compensateRedisStockAfterCancel(order);
         }
 
         // 2. 返还积分并记录流水台账
-        if (refund) {
-            // 退分前先判学生是否存在（拦截已注销/不存在的学生，避免 null 拆箱引发 NPE 导致 RabbitMQ 消息无限重投死循环）
-            Student student = studentMapper.selectById(order.getStudentId());
-            if (student == null || (student.getDeleted() != null && student.getDeleted() == 1)) {
-                log.warn("[取消订单/退分告警] 学生不存在或已被注销，跳过退分及台账: studentId={}, orderId={}, orderNo={}, pointsCost={}",
-                        order.getStudentId(), order.getId(), order.getOrderNo(), order.getPointsCost());
+        if (refund && student != null) {
+            studentMapper.addCurrentPoints(order.getStudentId(), order.getPointsCost());
+            Integer curPoints = studentMapper.selectCurrentPoints(order.getStudentId());
+            int afterPoints = curPoints != null ? curPoints : 0;
+            String remark;
+            if (operatorId != null && operatorId == 0L) {
+                remark = String.format("订单【%s】超时未提货，系统自动取消并退还积分", order.getOrderNo());
+            } else if (operatorId == null) {
+                remark = String.format("兑换订单【%s】取消，原路返还积分", order.getOrderNo());
             } else {
-                studentMapper.addCurrentPoints(order.getStudentId(), order.getPointsCost());
-                Integer curPoints = studentMapper.selectCurrentPoints(order.getStudentId());
-                int afterPoints = curPoints != null ? curPoints : 0;
-                String remark;
-                if (operatorId != null && operatorId == 0L) {
-                    remark = String.format("订单【%s】超时未提货，系统自动取消并退还积分", order.getOrderNo());
-                } else if (operatorId == null) {
-                    remark = String.format("兑换订单【%s】取消，原路返还积分", order.getOrderNo());
-                } else {
-                    remark = String.format("管理员取消订单【%s】，全额退还积分", order.getOrderNo());
-                }
-
-                pointLedger.record(order.getStudentId(), com.campus.modules.mall.entity.PointRecordType.ORDER_REFUND.getCode(), order.getPointsCost(), afterPoints,
-                        remark, order.getOrderNo(), order.getId(), operatorId);
+                remark = String.format("管理员取消订单【%s】，全额退还积分", order.getOrderNo());
             }
+
+            pointLedger.record(order.getStudentId(), com.campus.modules.mall.entity.PointRecordType.ORDER_REFUND.getCode(), order.getPointsCost(), afterPoints,
+                    remark, order.getOrderNo(), order.getId(), operatorId);
         }
 
         return true;
@@ -718,13 +738,22 @@ public class StudentGiftServiceImpl extends ServiceImpl<StudentGiftMapper, Stude
             if (result == 1) {
                 log.info("[取消订单/Redis回补] 已同步回补秒杀可用库存: orderId={}, giftId={}, quantity={}",
                         orderId, giftId, quantity);
+                if (localMessageService != null) {
+                    localMessageService.markConsumed(dedupeId);
+                }
             } else if (result == 0) {
                 log.info("[取消订单/Redis回补] 该订单已回补过，幂等跳过: orderId={}", orderId);
+                if (localMessageService != null) {
+                    localMessageService.markConsumed(dedupeId);
+                }
             } else if (result == -1) {
                 log.warn("[取消订单/Redis回补] 库存 key 不存在，跳过回补；下次秒杀按 MySQL 实存预热时已包含本次回补量: "
                         + "orderId={}, giftId={}", orderId, giftId);
+                if (localMessageService != null) {
+                    localMessageService.markConsumed(dedupeId);
+                }
             } else {
-                log.error("[取消订单/Redis回补] 回补执行异常，交由 5 分钟对账告警兜底: orderId={}, giftId={}",
+                log.error("[取消订单/Redis回补] 回补执行异常，交由 Outbox 重试定时任务兜底: orderId={}, giftId={}",
                         orderId, giftId);
             }
             // 礼品详情缓存里可能带着旧库存，双删一次让移动端立刻看到新值
@@ -761,8 +790,12 @@ public class StudentGiftServiceImpl extends ServiceImpl<StudentGiftMapper, Stude
             com.campus.common.tx.AfterCommitExecutor.run(() -> {
                 try {
                     String stuTitle = "⏰ 礼品提货已超时取消";
-                    String stuContent = String.format("您的礼品订单【%s】因逾期 24 小时未到指定地点核销，系统已自动取消订单并将 %d 积分全额原路退还您的账户。",
-                            order.getOrderNo(), order.getPointsCost());
+                    boolean actuallyRefunded = order.getRefundPointsStatus() != null && order.getRefundPointsStatus() == 1;
+                    String refundDesc = actuallyRefunded
+                            ? String.format("并将 %d 积分全额原路退还您的账户。", order.getPointsCost())
+                            : "。";
+                    String stuContent = String.format("您的礼品订单【%s】因逾期 24 小时未到指定地点核销，系统已自动取消订单%s",
+                            order.getOrderNo(), refundDesc);
                     sysNoticeService.createAndSendNotice(2, order.getStudentId(), "gift_expire", stuTitle, stuContent, order.getId());
                 } catch (Exception e) {
                     log.warn("发送超时关单通知失败: {}", e.getMessage());

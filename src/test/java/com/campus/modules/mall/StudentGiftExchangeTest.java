@@ -546,6 +546,11 @@ class StudentGiftExchangeTest {
         order.setPointsCost(50);
         order.setStatus(1);
 
+        Student student = new Student();
+        student.setId(studentId);
+        student.setDeleted(0);
+        when(studentMapper.selectById(studentId)).thenReturn(student);
+
         when(studentGiftMapper.selectById(orderId)).thenReturn(order);
         when(studentGiftMapper.cancelOrderWithStatusGuard(eq(orderId), eq(1), eq(1), any(LocalDateTime.class), anyString(), isNull()))
                 .thenReturn(1);
@@ -609,6 +614,11 @@ class StudentGiftExchangeTest {
         order.setQuantity(1);
         order.setPointsCost(30);
         order.setStatus(1);
+
+        Student student = new Student();
+        student.setId(studentId);
+        student.setDeleted(0);
+        when(studentMapper.selectById(studentId)).thenReturn(student);
 
         when(studentGiftMapper.selectById(orderId)).thenReturn(order);
         when(studentGiftMapper.cancelOrderWithStatusGuard(eq(orderId), eq(1), eq(1), any(LocalDateTime.class), anyString(), isNull()))

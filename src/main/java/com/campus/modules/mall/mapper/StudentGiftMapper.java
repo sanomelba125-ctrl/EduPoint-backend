@@ -55,4 +55,10 @@ public interface StudentGiftMapper extends BaseMapper<StudentGift> {
                                        @Param("deliveryTime") LocalDateTime deliveryTime,
                                        @Param("operatorId") Long operatorId,
                                        @Param("remark") String remark);
+
+    /**
+     * 更新订单退分状态 (P3: 退分失败/学生不存在时将假成功的 1 修正为 0)
+     */
+    @Update("UPDATE student_gift SET refund_points_status = #{status} WHERE id = #{id} AND deleted = 0")
+    int updateRefundPointsStatus(@Param("id") Long id, @Param("status") Integer status);
 }

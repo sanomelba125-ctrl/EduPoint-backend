@@ -49,6 +49,8 @@ public class OutboxRetryScheduler {
     public static final String BIZ_ORDER_CREATE = "GIFT_ORDER_CREATE";
     /** 业务类型：24 小时延时关单。 */
     public static final String BIZ_ORDER_DELAY = "GIFT_ORDER_DELAY";
+    /** 业务类型：取消订单/超时关单后的 Redis 可用库存幂等回补兜底 (P1)。 */
+    public static final String BIZ_STOCK_COMPENSATE = "STOCK_COMPENSATE";
 
     /** 最大重试次数与查询上界共用同一来源，避免两处写死不同数字导致永久卡死。 */
     private static final int MAX_RETRIES = LocalMessageService.MAX_PUBLISH_RETRIES;
@@ -114,6 +116,9 @@ public class OutboxRetryScheduler {
                 }
 
                 dispatch(msg);
+                if (BIZ_STOCK_COMPENSATE.equals(msg.getBizType())) {
+                    continue;
+                }
                 // 注意：这里不 markPublished。消息是否真的被 Broker 接收，由 confirm 回调决定；
                 // 提前标记会把「发送调用没抛异常」误当成「Broker 已收到」，一旦 Broker 拒收消息就永久丢失。
                 log.info("[Outbox补偿] 已重新提交至 Broker，等待发布确认: messageId={}, bizType={}",
@@ -121,7 +126,8 @@ public class OutboxRetryScheduler {
             } catch (Exception e) {
                 log.warn("[Outbox补偿] 补偿投递失败，累计重试次数: messageId={}, err={}",
                         msg.getMessageId(), e.getMessage());
-                localMessageService.incrementRetry(msg.getMessageId(), msg.getRetryCount() + 1, e.getMessage());
+                int currentRetry = msg.getRetryCount() != null ? msg.getRetryCount() : 0;
+                localMessageService.incrementRetry(msg.getMessageId(), currentRetry + 1, e.getMessage());
                 metricsCollector.recordOutboxRetry();
             } finally {
                 if (originalTraceId != null) {
@@ -169,7 +175,55 @@ public class OutboxRetryScheduler {
             return;
         }
 
+        if (BIZ_STOCK_COMPENSATE.equals(bizType)) {
+            handleStockCompensate(message);
+            return;
+        }
+
         throw new IllegalArgumentException("未支持的 bizType: " + bizType);
+    }
+
+    /**
+     * 处理订单取消/超时关单后的 Redis 可用库存幂等回补 (P1)。
+     * 若 Redis 执行返回 1 (成功)、0 (已回补) 或 -1 (key不存在)，均视为完成并 markConsumed；
+     * 若异常 (返回 -2 或抛出异常)，抛出异常触发重试退避。
+     */
+    private void handleStockCompensate(LocalMessage message) {
+        Long giftId = null;
+        Integer quantity = null;
+        try {
+            Map<String, Object> map = JSON.parseObject(
+                    message.getPayload(), new TypeReference<Map<String, Object>>() {});
+            if (map != null) {
+                if (map.get("giftId") != null) {
+                    giftId = Long.valueOf(map.get("giftId").toString());
+                }
+                if (map.get("quantity") != null) {
+                    quantity = Integer.valueOf(map.get("quantity").toString());
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[Outbox补偿/库存回补] 解析库存回补消息体异常: messageId={}, err={}",
+                    message.getMessageId(), e.getMessage());
+        }
+
+        if (giftId == null || quantity == null || quantity <= 0) {
+            throw new IllegalStateException("库存回补消息体缺少合法参数: " + message.getMessageId());
+        }
+
+        if (giftStockRedisService == null) {
+            throw new IllegalStateException("giftStockRedisService 为空，无法执行库存回补: " + message.getMessageId());
+        }
+
+        int result = giftStockRedisService.compensateStockOnce(giftId, quantity, message.getMessageId());
+        if (result == 1 || result == 0 || result == -1) {
+            log.info("[Outbox补偿/库存回补] 回补秒杀库存成功(result={}): messageId={}, giftId={}, quantity={}",
+                    result, message.getMessageId(), giftId, quantity);
+            localMessageService.markConsumed(message.getMessageId());
+            giftStockRedisService.evictGiftCacheWithDoubleDelete(giftId);
+        } else {
+            throw new IllegalStateException("Redis 一次性库存回补失败(result=" + result + "): " + message.getMessageId());
+        }
     }
 
     /**
@@ -192,6 +246,9 @@ public class OutboxRetryScheduler {
         } else if (BIZ_ORDER_DELAY.equals(bizType)) {
             log.error("[Outbox报警] 延时关单消息投递重试超限，该订单将由超时兜底扫描任务关单: bizId={}, messageId={}",
                     message.getBizId(), message.getMessageId());
+        } else if (BIZ_STOCK_COMPENSATE.equals(bizType)) {
+            log.error("[Outbox报警] 取消订单库存回补达到最大重试次数，需人工介入: messageId={}, bizId={}",
+                    message.getMessageId(), message.getBizId());
         } else {
             compensatePreDeductedStock(message, "未知业务类型");
         }

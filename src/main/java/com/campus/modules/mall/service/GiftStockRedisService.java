@@ -3,8 +3,8 @@ package com.campus.modules.mall.service;
 import com.campus.common.exception.BusinessException;
 import com.campus.modules.mall.entity.Gift;
 import com.campus.modules.mall.mapper.GiftMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -28,7 +28,6 @@ import java.util.concurrent.TimeUnit;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class GiftStockRedisService {
 
     public static final String KEY_PREFIX_STOCK = "gift:stock:";
@@ -38,6 +37,20 @@ public class GiftStockRedisService {
 
     private final StringRedisTemplate redis;
     private final GiftMapper giftMapper;
+    private final LocalMessageService localMessageService;
+
+    public GiftStockRedisService(StringRedisTemplate redis, GiftMapper giftMapper) {
+        this(redis, giftMapper, null);
+    }
+
+    @Autowired
+    public GiftStockRedisService(StringRedisTemplate redis,
+                                 GiftMapper giftMapper,
+                                 @Autowired(required = false) LocalMessageService localMessageService) {
+        this.redis = redis;
+        this.giftMapper = giftMapper;
+        this.localMessageService = localMessageService;
+    }
 
     private static final DefaultRedisScript<Long> DECR_SCRIPT;
     private static final DefaultRedisScript<Long> INCR_SCRIPT;
@@ -165,8 +178,18 @@ public class GiftStockRedisService {
                     throw new BusinessException("您选择的礼品不存在");
                 }
                 int dbStock = (gift.getStock() != null && gift.getStock() > 0) ? gift.getStock() : 0;
+                // 扣除在途预扣量，保证与对账逻辑口径一致，防止秒杀冷启动超卖 (P2-2)
+                int inflightQty = 0;
+                if (localMessageService != null) {
+                    try {
+                        inflightQty = localMessageService.countInflightOrderQtyByGift().getOrDefault(giftId, 0);
+                    } catch (Exception e) {
+                        log.warn("[Redis预扣] 统计在途预扣量异常，降级为0: giftId={}, err={}", giftId, e.getMessage());
+                    }
+                }
+                int expectedStock = Math.max(0, dbStock - Math.max(0, inflightQty));
                 // 只允许首个请求写入初始库存：并发冷启动时不得把别人已扣减的值覆盖回数据库旧值
-                warmupStockIfAbsent(giftId, dbStock);
+                warmupStockIfAbsent(giftId, expectedStock);
 
                 // 在 key 的当前值上再次原子扣减；若其他请求已扣到 0，Lua 返回 0 而不是超扣
                 Long retryResult = redis.execute(DECR_SCRIPT, Collections.singletonList(key), String.valueOf(quantity));
