@@ -10,152 +10,339 @@ import com.campus.modules.ai.client.LlmClientFactory;
 import com.campus.modules.ai.client.dto.LlmChatRequest;
 import com.campus.modules.ai.client.dto.LlmChatResponse;
 import com.campus.modules.ai.client.dto.LlmStreamConsumer;
+import com.campus.modules.ai.client.dto.LlmTokenUsage;
 import com.campus.modules.ai.config.AiConfig;
+import com.campus.modules.ai.metrics.AiMetricsCollector;
+import com.campus.modules.ai.rag.QueryRewriter;
+import com.campus.modules.ai.service.AiConversationMemoryService;
 import com.campus.modules.ai.service.AiIntentClassifier;
 import com.campus.modules.ai.service.AiMessageService;
+import com.campus.modules.ai.service.ConversationMemoryContext;
 import com.campus.modules.ai.service.LlmAgentService;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 大模型 Agent 调度与工具协同执行领域服务实现
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class LlmAgentServiceImpl implements LlmAgentService {
 
     private final LlmClientFactory llmClientFactory;
     private final ToolRegistry toolRegistry;
     private final AiConfig aiConfig;
     private final AiMessageService aiMessageService;
+    private final AiConversationMemoryService memoryService;
+    private final AiMetricsCollector metricsCollector;
+    private final QueryRewriter queryRewriter;
+
+    public LlmAgentServiceImpl(
+            LlmClientFactory llmClientFactory,
+            ToolRegistry toolRegistry,
+            AiConfig aiConfig,
+            AiMessageService aiMessageService) {
+        this(llmClientFactory, toolRegistry, aiConfig, aiMessageService, null, null, null);
+    }
+
+    public LlmAgentServiceImpl(
+            LlmClientFactory llmClientFactory,
+            ToolRegistry toolRegistry,
+            AiConfig aiConfig,
+            AiMessageService aiMessageService,
+            @Nullable AiConversationMemoryService memoryService,
+            @Nullable AiMetricsCollector metricsCollector) {
+        this(llmClientFactory, toolRegistry, aiConfig, aiMessageService, memoryService, metricsCollector, null);
+    }
+
+    @Autowired
+    public LlmAgentServiceImpl(
+            LlmClientFactory llmClientFactory,
+            ToolRegistry toolRegistry,
+            AiConfig aiConfig,
+            AiMessageService aiMessageService,
+            @Nullable AiConversationMemoryService memoryService,
+            @Nullable AiMetricsCollector metricsCollector,
+            @Nullable QueryRewriter queryRewriter) {
+        this.llmClientFactory = llmClientFactory;
+        this.toolRegistry = toolRegistry;
+        this.aiConfig = aiConfig;
+        this.aiMessageService = aiMessageService;
+        this.memoryService = memoryService;
+        this.metricsCollector = metricsCollector;
+        this.queryRewriter = queryRewriter;
+    }
 
     @Override
     public boolean runLlmAgentLoop(String cleanQuestion, Long studentId, String conversationId, SseEmitter emitter) {
-        LlmClient client = llmClientFactory.getPrimaryClient();
-        if (!client.isAvailable()) {
-            log.warn("当前模型客户端 [{}] 暂不可用，放弃大模型握手", client.getProvider());
+        LlmClient activeClient = llmClientFactory.getPrimaryClient();
+        if (!activeClient.isAvailable()) {
+            log.warn("当前模型客户端 [{}] 暂不可用，放弃大模型握手", activeClient.getProvider());
+            recordFallback("client_unavailable");
             return false;
         }
 
-        String providerTag = client.getProvider().toUpperCase();
+        boolean switchedToFailover = false;
+        String activeProviderTag = activeClient.getProvider().toUpperCase();
+        String activeProviderLower = activeClient.getProvider().toLowerCase();
+        String activeModelName = resolveModelForClient(activeClient, false);
+
+        AiConfig.Agent agentCfg = aiConfig.getAgent();
+        int maxSteps = agentCfg != null ? Math.max(1, agentCfg.getMaxSteps()) : 5;
+        int maxToolCallsPerStep = agentCfg != null ? Math.max(1, agentCfg.getMaxToolCallsPerStep()) : 3;
+        int maxTotalToolCalls = agentCfg != null ? Math.max(1, agentCfg.getMaxTotalToolCalls()) : 6;
+        int maxContextChars = agentCfg != null ? Math.max(4000, agentCfg.getMaxContextChars()) : 24000;
 
         try {
             // -----------------------------------------------------------------
-            // 第一轮请求 (Round 1): 工具决策判定 (stream = false)
+            // 加载多轮对话记忆 (Redis 滑动窗口 + 滚动摘要)
             // -----------------------------------------------------------------
-            List<Map<String, Object>> messages = new ArrayList<>();
-            messages.add(Map.of("role", "system", "content", buildSystemPrompt()));
-            messages.add(Map.of("role", "user", "content", cleanQuestion));
+            ConversationMemoryContext memory = memoryService != null
+                    ? memoryService.loadContext(studentId, conversationId, cleanQuestion)
+                    : ConversationMemoryContext.empty();
 
-            LlmChatRequest round1Request = new LlmChatRequest(
-                    aiConfig.getModel(),
-                    messages,
-                    toolRegistry.getPublicToolDefinitions(),
-                    "auto",
-                    aiConfig.getTemperature(),
-                    aiConfig.getMaxTokens(),
-                    aiConfig.getReasoningEffort(),
-                    false
-            );
-
-            LlmChatResponse round1Resp = client.chat(round1Request);
-            if (!round1Resp.success()) {
-                log.warn("大模型 Round 1 握手失败: statusCode={}, rawBody={}", round1Resp.statusCode(), round1Resp.rawBody());
-                return false;
+            List<Map<String, Object>> loopMessages = new ArrayList<>();
+            loopMessages.add(Map.of("role", "system", "content", buildSystemPrompt(memory)));
+            if (memory.recentMessages() != null && !memory.recentMessages().isEmpty()) {
+                loopMessages.addAll(memory.recentMessages());
             }
+            loopMessages.add(Map.of("role", "user", "content", cleanQuestion));
 
-            // 情况 A: 大模型判定无需调用工具，直接给出回答
-            if (!round1Resp.hasToolCalls()) {
-                String directAnswer = round1Resp.content();
-                if (StringUtils.hasText(directAnswer)) {
-                    streamDirectText(emitter, directAnswer, providerTag);
-                    aiMessageService.saveMessage(studentId, conversationId, "assistant", directAnswer, providerTag, null);
+            Set<String> executedSignatures = new HashSet<>();
+            List<ToolExecutionRecord> executedRecords = new ArrayList<>();
+            JSONObject lastExecutedToolRecord = null;
+            JSONObject actionConfirmPayload = null;
+            int totalToolCalls = 0;
+            int stepsExecuted = 0;
+            long loopStartMs = System.currentTimeMillis();
+
+            // -----------------------------------------------------------------
+            // 有界多步 ReAct 循环 (最多 maxSteps 步、防死循环去重与总工具预算控制)
+            // -----------------------------------------------------------------
+            for (int step = 1; step <= maxSteps; step++) {
+                stepsExecuted = step;
+                LlmChatRequest stepRequest = new LlmChatRequest(
+                        activeModelName,
+                        new ArrayList<>(loopMessages),
+                        toolRegistry.getPublicToolDefinitions(),
+                        "auto",
+                        aiConfig.getTemperature(),
+                        aiConfig.getMaxTokens(),
+                        aiConfig.getReasoningEffort(),
+                        false
+                );
+
+                long stepStartMs = System.currentTimeMillis();
+                LlmChatResponse stepResp = activeClient.chat(stepRequest);
+                long stepCostMs = System.currentTimeMillis() - stepStartMs;
+                recordLlmDuration(activeProviderLower, activeModelName, "step" + step, stepResp.success(), stepCostMs);
+                if (stepResp.usage() != null) {
+                    recordTokenUsage(activeProviderLower, activeModelName, stepResp.usage());
+                }
+
+                // 主通道发生 429 / 5xx / 超时时，且尚未下发流式正文，自动切至备用通道重试 1 次
+                if (!stepResp.success() && !switchedToFailover && isFailoverEligibleStatus(stepResp.statusCode())) {
+                    Optional<LlmClient> failoverOpt = llmClientFactory.getFailoverClient();
+                    if (failoverOpt != null
+                            && failoverOpt.isPresent()
+                            && failoverOpt.get() != activeClient
+                            && failoverOpt.get().isAvailable()) {
+                        LlmClient fbClient = failoverOpt.get();
+                        String fbReason = failoverReasonForStatus(stepResp.statusCode());
+                        String primaryProvider = activeProviderLower;
+                        switchedToFailover = true;
+                        activeClient = fbClient;
+                        activeProviderTag = activeClient.getProvider().toUpperCase();
+                        activeProviderLower = activeClient.getProvider().toLowerCase();
+                        activeModelName = resolveModelForClient(activeClient, true);
+                        recordFallback(fbReason);
+                        log.warn("【LLM Failover】主通道 [{}] Step {} 返回 {}，已自动切换备用通道 [{}:{}] 重试",
+                                primaryProvider, step, stepResp.statusCode(), activeProviderLower, activeModelName);
+
+                        LlmChatRequest retryRequest = new LlmChatRequest(
+                                activeModelName,
+                                new ArrayList<>(loopMessages),
+                                toolRegistry.getPublicToolDefinitions(),
+                                "auto",
+                                aiConfig.getTemperature(),
+                                aiConfig.getMaxTokens(),
+                                aiConfig.getReasoningEffort(),
+                                false
+                        );
+                        long retryStartMs = System.currentTimeMillis();
+                        stepResp = activeClient.chat(retryRequest);
+                        long retryCostMs = System.currentTimeMillis() - retryStartMs;
+                        recordLlmDuration(activeProviderLower, activeModelName, "step" + step, stepResp.success(), retryCostMs);
+                        if (stepResp.usage() != null) {
+                            recordTokenUsage(activeProviderLower, activeModelName, stepResp.usage());
+                        }
+                    }
+                }
+
+                if (!stepResp.success()) {
+                    log.warn("大模型 Step {} 握手失败: provider={}, statusCode={}, rawBody={}",
+                            step, activeProviderLower, stepResp.statusCode(), stepResp.rawBody());
+                    if (step == 1 && executedRecords.isEmpty()) {
+                        recordFallback("round1_failed");
+                        return false;
+                    }
+                    recordFallback("react_step_failed");
+                    recordAgentLoop(stepsExecuted, totalToolCalls, actionConfirmPayload != null);
+                    streamToolResultsFallback(emitter, executedRecords);
                     return true;
                 }
-                return false;
-            }
 
-            // 情况 B: 大模型判定需要调用工具 (Function Calling)
-            List<Map<String, Object>> toolCalls = round1Resp.toolCalls();
-            int maxToolCalls = Math.min(toolCalls.size(), 3);
-            log.info("【大模型决策触发 Function Calling】下发工具数: {}，执行上限: {}", toolCalls.size(), maxToolCalls);
-
-            List<Map<String, Object>> round2Messages = new ArrayList<>(messages);
-            Map<String, Object> assistantMsg = new HashMap<>();
-            assistantMsg.put("role", "assistant");
-            assistantMsg.put("tool_calls", toolCalls);
-            round2Messages.add(assistantMsg);
-
-            JSONObject lastExecutedToolRecord = null;
-            List<ToolExecutionRecord> executedRecords = new ArrayList<>();
-
-            for (int i = 0; i < maxToolCalls; i++) {
-                Map<String, Object> tc = toolCalls.get(i);
-                String callId = (String) tc.get("id");
-                Map<?, ?> func = (Map<?, ?>) tc.get("function");
-                String funcName = func != null ? (String) func.get("name") : "";
-                String argsStr = func != null ? (String) func.get("arguments") : "{}";
-
-                // 安全校验: 只能调用只读公开工具
-                if (!toolRegistry.isPublicTool(funcName)) {
-                    log.warn("【安全拦截】大模型试图调用非公开工具: {}，已拒绝", funcName);
-                    Map<String, Object> rejectResult = Map.of(
-                            "role", "tool",
-                            "tool_call_id", callId,
-                            "name", funcName,
-                            "content", "{\"success\":false,\"error\":\"该工具为个人查询工具，已由本地安全隔离处理\"}"
-                    );
-                    round2Messages.add(rejectResult);
-                    continue;
+                // 情况 A: 模型给出最终自然语言答复；若 Step 1 对实时目录/写操作请求未调工具直接回答，强制纠偏
+                if (!stepResp.hasToolCalls()) {
+                    if (step == 1
+                            && executedRecords.isEmpty()
+                            && maxSteps >= 2
+                            && requiresLiveCatalogOrActionTool(cleanQuestion)) {
+                        log.warn("【ReAct 防幻觉纠偏】模型未调用工具即直接回答实时目录/写操作请求，强制进入下一步调用真实工具: query='{}'", cleanQuestion);
+                        loopMessages.add(Map.of(
+                                "role", "user",
+                                "content", "系统纠偏：你尚未调用任何工具查询实时数据库，严禁凭记忆或历史格式编造活动、礼品、库存或名额。请立即调用对应工具（search_open_activities / search_mall_gifts / prepare_activity_signup / prepare_gift_exchange）获取真实数据后再作答。"
+                        ));
+                        continue;
+                    }
+                    String directAnswer = stepResp.content();
+                    if (StringUtils.hasText(directAnswer)) {
+                        recordTtft(activeProviderLower, activeModelName, System.currentTimeMillis() - loopStartMs);
+                        recordAgentLoop(stepsExecuted, totalToolCalls, actionConfirmPayload != null);
+                        streamDirectText(emitter, directAnswer, activeProviderTag);
+                        String toolCallJson = lastExecutedToolRecord != null ? lastExecutedToolRecord.toJSONString() : null;
+                        aiMessageService.saveMessage(studentId, conversationId, "assistant", directAnswer, activeProviderTag, toolCallJson);
+                        appendMemoryTurn(studentId, conversationId, cleanQuestion, directAnswer);
+                        return true;
+                    }
+                    if (executedRecords.isEmpty()) {
+                        recordFallback("round1_empty_answer");
+                        return false;
+                    }
+                    recordFallback("react_empty_answer");
+                    recordAgentLoop(stepsExecuted, totalToolCalls, actionConfirmPayload != null);
+                    streamToolResultsFallback(emitter, executedRecords);
+                    return true;
                 }
 
-                // 推送工具调用开始事件
-                JSONObject startEvent = new JSONObject();
-                startEvent.put("toolCallId", callId);
-                startEvent.put("toolName", funcName);
-                startEvent.put("status", "CALLING");
-                startEvent.put("arguments", argsStr);
-                sendChunk(emitter, "", false, "TOOL_AGENT", startEvent);
+                // 情况 B: 执行本轮 Function Calling 工具调用
+                List<Map<String, Object>> toolCalls = stepResp.toolCalls();
+                int stepLimit = Math.min(toolCalls.size(), maxToolCallsPerStep);
+                log.info("【ReAct Step {} 触发工具调用】下发工具数: {}，本轮上限: {}，累计已执行: {}",
+                        step, toolCalls.size(), stepLimit, totalToolCalls);
 
-                // 强制注入 studentId 安全执行工具
-                ToolExecutionRecord record = toolRegistry.executeTool(callId, funcName, argsStr, studentId);
-                executedRecords.add(record);
+                Map<String, Object> assistantMsg = new HashMap<>();
+                assistantMsg.put("role", "assistant");
+                assistantMsg.put("tool_calls", toolCalls);
+                loopMessages.add(assistantMsg);
 
-                // 推送工具调用完成事件
-                JSONObject doneEvent = new JSONObject();
-                doneEvent.put("toolCallId", callId);
-                doneEvent.put("toolName", funcName);
-                doneEvent.put("status", record.getStatus());
-                doneEvent.put("description", record.getDescription());
-                doneEvent.put("arguments", argsStr);
-                doneEvent.put("resultFactJson", record.getResultFactJson());
-                doneEvent.put("executionTimeMs", record.getExecutionTimeMs());
-                sendChunk(emitter, "", false, "TOOL_AGENT", doneEvent);
+                int executedInStep = 0;
+                boolean hitActionConfirm = false;
 
-                lastExecutedToolRecord = doneEvent;
+                for (int i = 0; i < stepLimit; i++) {
+                    Map<String, Object> tc = toolCalls.get(i);
+                    String callId = (String) tc.get("id");
+                    Map<?, ?> func = (Map<?, ?>) tc.get("function");
+                    String funcName = func != null ? (String) func.get("name") : "";
+                    String argsStr = func != null ? (String) func.get("arguments") : "{}";
 
-                // 组装 role: tool 消息
-                Map<String, Object> toolMsg = new HashMap<>();
-                toolMsg.put("role", "tool");
-                toolMsg.put("tool_call_id", callId);
-                toolMsg.put("name", funcName);
-                toolMsg.put("content", record.getResultFactJson());
-                round2Messages.add(toolMsg);
+                    if (!toolRegistry.isPublicTool(funcName)) {
+                        log.warn("【安全拦截】大模型试图调用非公开工具: {}，已拒绝", funcName);
+                        loopMessages.add(Map.of(
+                                "role", "tool",
+                                "tool_call_id", callId,
+                                "name", funcName,
+                                "content", "{\"success\":false,\"error\":\"该工具为个人隐私查询工具，已由本地安全隔离处理\"}"
+                        ));
+                        continue;
+                    }
+
+                    if (totalToolCalls >= maxTotalToolCalls) {
+                        loopMessages.add(Map.of(
+                                "role", "tool",
+                                "tool_call_id", callId,
+                                "name", funcName,
+                                "content", "{\"success\":false,\"error\":\"已达到单次对话工具调用次数上限，请基于已有结果直接回复用户\"}"
+                        ));
+                        continue;
+                    }
+
+                    String effectiveArgsStr = maybeRewriteKnowledgeToolArgs(funcName, argsStr, memory);
+                    String signature = funcName + ":" + normalizeArgsForSignature(effectiveArgsStr);
+                    if (executedSignatures.contains(signature)) {
+                        log.info("【ReAct 防死循环拦截】跳过重复工具调用: {}", signature);
+                        loopMessages.add(Map.of(
+                                "role", "tool",
+                                "tool_call_id", callId,
+                                "name", funcName,
+                                "content", "{\"success\":false,\"error\":\"已执行过相同参数的工具调用，请勿重复调用，请基于已有结果直接回复用户\"}"
+                        ));
+                        continue;
+                    }
+
+                    executedSignatures.add(signature);
+                    totalToolCalls++;
+                    executedInStep++;
+
+                    JSONObject startEvent = new JSONObject();
+                    startEvent.put("toolCallId", callId);
+                    startEvent.put("toolName", funcName);
+                    startEvent.put("status", "CALLING");
+                    startEvent.put("arguments", argsStr);
+                    sendChunk(emitter, "", false, "TOOL_AGENT", startEvent);
+
+                    ToolExecutionRecord record = toolRegistry.executeTool(callId, funcName, effectiveArgsStr, studentId);
+                    executedRecords.add(record);
+
+                    JSONObject doneEvent = new JSONObject();
+                    doneEvent.put("toolCallId", callId);
+                    doneEvent.put("toolName", funcName);
+                    doneEvent.put("status", record.getStatus());
+                    doneEvent.put("description", record.getDescription());
+                    doneEvent.put("arguments", effectiveArgsStr);
+                    doneEvent.put("resultFactJson", record.getResultFactJson());
+                    doneEvent.put("executionTimeMs", record.getExecutionTimeMs());
+                    sendChunk(emitter, "", false, "TOOL_AGENT", doneEvent);
+
+                    lastExecutedToolRecord = doneEvent;
+
+                    Map<String, Object> toolMsg = new HashMap<>();
+                    toolMsg.put("role", "tool");
+                    toolMsg.put("tool_call_id", callId);
+                    toolMsg.put("name", funcName);
+                    toolMsg.put("content", record.getResultFactJson());
+                    loopMessages.add(toolMsg);
+
+                    JSONObject confirmCard = maybeBuildActionConfirm(record);
+                    if (confirmCard != null) {
+                        actionConfirmPayload = confirmCard;
+                        hitActionConfirm = true;
+                        sendChunk(emitter, "", false, "ACTION_CONFIRM", null, confirmCard);
+                    }
+                }
+
+                if (hitActionConfirm
+                        || totalToolCalls >= maxTotalToolCalls
+                        || executedInStep == 0
+                        || estimateMessageChars(loopMessages) >= maxContextChars) {
+                    break;
+                }
             }
 
             // -----------------------------------------------------------------
-            // 第二轮请求 (Round 2): 大模型基于 Fact JSON 组织最终自然语言解答 (stream = true)
+            // 最终流式总结阶段：基于全链路 Fact JSON 组织最终自然语言回复 (stream = true)
             // -----------------------------------------------------------------
-            LlmChatRequest round2Request = new LlmChatRequest(
-                    aiConfig.getModel(),
-                    round2Messages,
+            LlmChatRequest finalRequest = new LlmChatRequest(
+                    activeModelName,
+                    loopMessages,
                     null,
                     null,
                     aiConfig.getTemperature(),
@@ -166,43 +353,190 @@ public class LlmAgentServiceImpl implements LlmAgentService {
 
             StringBuilder fullAnswerBuilder = new StringBuilder();
             AtomicBoolean streamSuccess = new AtomicBoolean(true);
+            AtomicBoolean firstTokenRecorded = new AtomicBoolean(false);
+            AtomicReference<LlmTokenUsage> streamUsage = new AtomicReference<>();
+            AtomicReference<Throwable> streamError = new AtomicReference<>();
+            long finalStartMs = System.currentTimeMillis();
 
-            client.streamChat(round2Request, new LlmStreamConsumer() {
-                @Override
-                public void onChunk(String deltaText, boolean finish) {
-                    if (StringUtils.hasText(deltaText)) {
-                        fullAnswerBuilder.append(deltaText);
-                        sendChunk(emitter, deltaText, finish, providerTag, null);
-                    }
+            invokeStreamChat(activeClient, finalRequest, emitter, activeProviderLower, activeProviderTag,
+                    activeModelName, finalStartMs, fullAnswerBuilder, streamSuccess, firstTokenRecorded, streamUsage, streamError);
+
+            long finalCostMs = System.currentTimeMillis() - finalStartMs;
+            boolean finalOk = streamSuccess.get() && fullAnswerBuilder.length() > 0;
+            recordLlmDuration(activeProviderLower, activeModelName, "final", finalOk, finalCostMs);
+
+            // 首字尚未推送前遭遇 429/5xx/超时：安全切换到备用通道重试 1 次；若已推流则严禁中途换模型
+            if (!finalOk
+                    && !firstTokenRecorded.get()
+                    && fullAnswerBuilder.length() == 0
+                    && !switchedToFailover
+                    && isFailoverEligibleThrowable(streamError.get())) {
+                Optional<LlmClient> failoverOpt = llmClientFactory.getFailoverClient();
+                if (failoverOpt != null
+                        && failoverOpt.isPresent()
+                        && failoverOpt.get() != activeClient
+                        && failoverOpt.get().isAvailable()) {
+                    LlmClient fbClient = failoverOpt.get();
+                    String fbReason = isRateLimitThrowable(streamError.get())
+                            ? "primary_rate_limited_failover"
+                            : "primary_upstream_error_failover";
+                    String primaryProvider = activeProviderLower;
+                    switchedToFailover = true;
+                    activeClient = fbClient;
+                    activeProviderTag = activeClient.getProvider().toUpperCase();
+                    activeProviderLower = activeClient.getProvider().toLowerCase();
+                    activeModelName = resolveModelForClient(activeClient, true);
+                    recordFallback(fbReason);
+                    log.warn("【LLM Failover】主通道 [{}] 最终流式阶段首字前异常 ({})，已切换备用通道 [{}:{}] 重试",
+                            primaryProvider,
+                            streamError.get() != null ? streamError.get().getMessage() : "unknown",
+                            activeProviderLower,
+                            activeModelName);
+
+                    streamSuccess.set(true);
+                    streamUsage.set(null);
+                    streamError.set(null);
+                    finalStartMs = System.currentTimeMillis();
+                    LlmChatRequest retryFinalRequest = new LlmChatRequest(
+                            activeModelName,
+                            loopMessages,
+                            null,
+                            null,
+                            aiConfig.getTemperature(),
+                            aiConfig.getMaxTokens(),
+                            aiConfig.getReasoningEffort(),
+                            true
+                    );
+                    invokeStreamChat(activeClient, retryFinalRequest, emitter, activeProviderLower, activeProviderTag,
+                            activeModelName, finalStartMs, fullAnswerBuilder, streamSuccess, firstTokenRecorded, streamUsage, streamError);
+                    finalCostMs = System.currentTimeMillis() - finalStartMs;
+                    finalOk = streamSuccess.get() && fullAnswerBuilder.length() > 0;
+                    recordLlmDuration(activeProviderLower, activeModelName, "final", finalOk, finalCostMs);
                 }
+            }
 
-                @Override
-                public void onError(Throwable throwable) {
-                    log.warn("大模型 Round 2 流式返回异常: {}，无缝降级为本地事实卡片", throwable.getMessage());
-                    streamSuccess.set(false);
-                }
+            recordAgentLoop(stepsExecuted, totalToolCalls, actionConfirmPayload != null);
 
-                @Override
-                public void onComplete() {
-                    log.debug("大模型 Round 2 流式完成");
-                }
-            });
-
-            if (!streamSuccess.get() || fullAnswerBuilder.length() == 0) {
-                log.warn("Round 2 未生成有效文本，使用本地模板展示已查事实");
+            if (!finalOk) {
+                log.warn("最终流式阶段未生成有效文本，使用本地模板展示已查事实");
+                recordFallback("round2_stream_failed");
                 streamToolResultsFallback(emitter, executedRecords);
                 return true;
             }
 
-            // 持久化大模型最终答复与工具执行记录
+            LlmTokenUsage effectiveUsage = streamUsage.get();
+            if (effectiveUsage == null) {
+                effectiveUsage = LlmTokenUsage.estimated(estimateMessageChars(loopMessages), fullAnswerBuilder.length());
+            }
+            recordTokenUsage(activeProviderLower, activeModelName, effectiveUsage);
+
+            String finalAnswer = fullAnswerBuilder.toString();
             String toolCallJson = lastExecutedToolRecord != null ? lastExecutedToolRecord.toJSONString() : null;
-            aiMessageService.saveMessage(studentId, conversationId, "assistant", fullAnswerBuilder.toString(), providerTag, toolCallJson);
+            aiMessageService.saveMessage(studentId, conversationId, "assistant", finalAnswer, activeProviderTag, toolCallJson);
+            appendMemoryTurn(studentId, conversationId, cleanQuestion, finalAnswer);
 
             return true;
         } catch (Exception e) {
             log.error("执行大模型 Agent 循环时发生异常: {}", e.getMessage(), e);
+            recordFallback("loop_exception");
             return false;
         }
+    }
+
+    private void invokeStreamChat(
+            LlmClient client,
+            LlmChatRequest request,
+            SseEmitter emitter,
+            String providerLower,
+            String providerTag,
+            String modelName,
+            long finalStartMs,
+            StringBuilder fullAnswerBuilder,
+            AtomicBoolean streamSuccess,
+            AtomicBoolean firstTokenRecorded,
+            AtomicReference<LlmTokenUsage> streamUsage,
+            AtomicReference<Throwable> streamError) {
+        client.streamChat(request, new LlmStreamConsumer() {
+            @Override
+            public void onChunk(String deltaText, boolean finish) {
+                if (StringUtils.hasText(deltaText)) {
+                    if (firstTokenRecorded.compareAndSet(false, true)) {
+                        recordTtft(providerLower, modelName, System.currentTimeMillis() - finalStartMs);
+                    }
+                    fullAnswerBuilder.append(deltaText);
+                    sendChunk(emitter, deltaText, finish, providerTag, null);
+                }
+            }
+
+            @Override
+            public void onUsage(LlmTokenUsage usage) {
+                if (usage != null) {
+                    streamUsage.set(usage);
+                }
+            }
+
+            @Override
+            public void onError(Throwable throwable) {
+                log.warn("大模型最终流式总结返回异常: {}，评估是否可故障转移或降级",
+                        throwable != null ? throwable.getMessage() : "unknown");
+                streamError.set(throwable);
+                streamSuccess.set(false);
+            }
+
+            @Override
+            public void onComplete() {
+                log.debug("大模型最终流式总结完成");
+            }
+        });
+    }
+
+    private String resolveModelForClient(LlmClient target, boolean isFailover) {
+        if (llmClientFactory != null) {
+            String resolved = llmClientFactory.resolveModelName(target);
+            if (StringUtils.hasText(resolved)) {
+                return resolved;
+            }
+        }
+        if (isFailover && aiConfig.getFallback() != null && StringUtils.hasText(aiConfig.getFallback().getModel())) {
+            return aiConfig.getFallback().getModel().trim();
+        }
+        return aiConfig.getModel();
+    }
+
+    private boolean isFailoverEligibleStatus(int statusCode) {
+        return statusCode == 429 || statusCode >= 500 || statusCode <= 0;
+    }
+
+    private String failoverReasonForStatus(int statusCode) {
+        return statusCode == 429 ? "primary_rate_limited_failover" : "primary_upstream_error_failover";
+    }
+
+    private boolean isFailoverEligibleThrowable(Throwable throwable) {
+        if (throwable == null) {
+            return false;
+        }
+        if (throwable instanceof java.io.IOException) {
+            return true;
+        }
+        String msg = throwable.getMessage();
+        if (!StringUtils.hasText(msg)) {
+            return false;
+        }
+        String lower = msg.toLowerCase();
+        return lower.contains("429")
+                || lower.contains("rate_limit")
+                || lower.contains("http 5")
+                || lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("connect");
+    }
+
+    private boolean isRateLimitThrowable(Throwable throwable) {
+        if (throwable == null || !StringUtils.hasText(throwable.getMessage())) {
+            return false;
+        }
+        String lower = throwable.getMessage().toLowerCase();
+        return lower.contains("429") || lower.contains("rate_limit");
     }
 
     @Override
@@ -253,9 +587,16 @@ public class LlmAgentServiceImpl implements LlmAgentService {
             emitToolProgress(emitter, record);
             answer = buildCertificatesAnswer(record);
             toolEvent = toToolEvent(record);
+        } else if (AiIntentClassifier.isActionRequest(question)) {
+            answer = buildActionFallbackAnswer(question);
         } else {
+            String effectiveQuestion = question;
+            if (queryRewriter != null && memoryService != null && QueryRewriter.needsRewrite(question)) {
+                ConversationMemoryContext memory = memoryService.loadContext(studentId, conversationId, question);
+                effectiveQuestion = queryRewriter.rewrite(question, memory);
+            }
             JSONObject args = new JSONObject();
-            args.put("keyword", question);
+            args.put("keyword", effectiveQuestion);
             ToolExecutionRecord record = toolRegistry.executeTool("local_qa_" + System.currentTimeMillis(),
                     "search_platform_knowledge", args.toJSONString(), studentId);
             emitToolProgress(emitter, record);
@@ -267,6 +608,10 @@ public class LlmAgentServiceImpl implements LlmAgentService {
 
         String toolCallJson = toolEvent != null ? toolEvent.toJSONString() : null;
         aiMessageService.saveMessage(studentId, conversationId, "assistant", answer, "LOCAL_AGENT", toolCallJson);
+        String memoryAssistantContent = intent == AiIntentClassifier.Intent.KNOWLEDGE
+                ? answer
+                : AiConversationMemoryServiceImpl.LOCAL_AGENT_REDACTED_PLACEHOLDER;
+        appendMemoryTurn(studentId, conversationId, question, memoryAssistantContent);
     }
 
     private void streamToolResultsFallback(SseEmitter emitter, List<ToolExecutionRecord> records) {
@@ -491,15 +836,58 @@ public class LlmAgentServiceImpl implements LlmAgentService {
         }
     }
 
+    private String buildActionFallbackAnswer(String question) {
+        String normalized = question != null ? question.trim() : "";
+        if (normalized.contains("兑换") || normalized.contains("礼品") || normalized.contains("商城")) {
+            return """
+                    当前 AI 助手请求繁忙，已自动降级为本地指引，暂无法直接生成礼品兑换确认卡片。
+
+                    请稍后重试，或直接前往【积分商城】选择目标礼品完成自助兑换。""";
+        }
+        if (normalized.contains("报名") || normalized.contains("预约") || normalized.contains("参加") || normalized.contains("活动")) {
+            return """
+                    当前 AI 助手请求繁忙，已自动降级为本地指引，暂无法直接生成活动报名确认卡片。
+
+                    请稍后重试，或直接前往【活动大厅】找到目标活动完成自助报名。""";
+        }
+        return """
+                当前 AI 助手请求繁忙，已自动降级为本地指引，暂无法直接为您发起办理。
+
+                请稍后重试，或直接前往【活动大厅】或【积分商城】自助办理。""";
+    }
+
     private String buildKnowledgeAnswer(ToolExecutionRecord record, String question) {
         try {
             JSONObject json = JSON.parseObject(record.getResultFactJson());
+            if (json.getBooleanValue("refused")) {
+                if (requiresLiveCatalogOrActionTool(question)) {
+                    return "当前 AI 助手请求繁忙，暂无法实时检索活动或礼品目录。请稍后重试，或直接前往【活动大厅】/【积分商城】浏览最新列表。";
+                }
+                return "抱歉，官方知识库中暂未检索到与该问题高相关度的规则说明。为避免误导，建议联系辅导员或平台管理员确认最新规则。";
+            }
             JSONArray faqs = json.getJSONArray("matchedFaqs");
             if (faqs != null && !faqs.isEmpty()) {
                 JSONObject first = faqs.getJSONObject(0);
-                return String.format("【知识库官方解答 - %s】\n\n%s",
+                if (!first.containsKey("citationIndex")) {
+                    return String.format("【知识库官方解答 - %s】\n\n%s",
+                            first.getString("question"),
+                            first.getString("officialAnswer"));
+                }
+                StringBuilder sb = new StringBuilder();
+                sb.append(String.format("【知识库官方解答 - %s】\n\n%s [%d]\n\n",
                         first.getString("question"),
-                        first.getString("officialAnswer"));
+                        first.getString("officialAnswer"),
+                        first.getIntValue("citationIndex")));
+                sb.append("📚 **参考来源**：\n");
+                for (int i = 0; i < faqs.size(); i++) {
+                    JSONObject item = faqs.getJSONObject(i);
+                    String heading = item.getString("heading");
+                    sb.append(String.format("[%d] %s%s\n",
+                            item.getIntValue("citationIndex"),
+                            item.getString("question"),
+                            StringUtils.hasText(heading) ? " - " + heading : ""));
+                }
+                return sb.toString().trim();
             }
         } catch (Exception e) {
             log.warn("构建知识库回答异常: {}", e.getMessage());
@@ -518,21 +906,149 @@ public class LlmAgentServiceImpl implements LlmAgentService {
                 请问有什么具体问题可以帮您？""";
     }
 
-    private String buildSystemPrompt() {
-        return """
-                你是【校园活动积分平台】专属智能客服助理"小智"。
-                你的职责是热情、准确、严谨地解答学生关于校园活动、现场打卡、积分变动、礼品兑换及平台规则的咨询。
+    private String buildSystemPrompt(ConversationMemoryContext memory) {
+        String basePrompt = """
+                你是【校园活动积分平台】智能客服"小智"，负责解答活动、打卡、积分、礼品兑换与规则咨询并协助生成操作确认卡片。
 
-                【核心工具调用准则 (Function Calling)】：
-                1. 当用户询问通用规则与平台解答时，可调用知识库检索工具：search_platform_knowledge 检索官方规则知识。
-                2. 获得工具返回的业务事实 JSON 数据后，必须严格以该事实为依据，组织结构清晰、温暖热情的 Markdown 答复。严禁凭空捏造数据。
-                3. 工具失败或无结果时如实告知，不要编造数据。
-                4. 当用户询问个人私有数据（个人积分余额、兑换订单、提货码、报名记录、证书等）时，你**没有权限也不允许**查询或编造，
-                   更不要调用任何个人查询工具。请统一这样回复并引导用户重问：
-                   「你的个人数据由系统在本地安全查询，不会发送给外部模型。请把问题说得更具体一点再问一次，
-                   例如『我的积分』『我的订单』『我的活动』『我的证书』，我会直接从你的账户里查给你。」
-                   注意：不要回答「请查看上方查询结果」——那条路径已经不再由模型驱动，说了只会让用户看到空白。
-                5. 问候、感谢和能力介绍等问题通常不需要工具，直接友好回复即可。""";
+                【零幻觉铁律】：
+                - 涉及活动列表/名额、商城礼品/积分/库存、官方规则或「帮我报名/帮我兑换」时，本轮必须先调用对应工具查实时库，严禁跳过工具或凭历史文本编造名称、积分、库存或名额。
+
+                【工具调度与 HITL 红线】：
+                1. 多步串联：缺少精确 ID 时先调 search_open_activities / search_mall_gifts 获取 ID，再调 prepare_activity_signup / prepare_gift_exchange。
+                2. 二次确认：prepare_* 仅生成待确认卡片，不会直接报名或扣分下单；收到 requiresConfirmation=true 后须概括要点并提醒点击确认卡片，严禁在确认前宣称已成功。
+                3. 基于事实回答：严格依据工具 JSON 作答；若 matchedFaqs 含 citationIndex，正文标注 [1][2] 并附简明「参考来源」。若 refused=true 或 matchedCount=0，如实告知未检索到规则，严禁编造。
+                4. 个人隐私隔离：不得查询或编造个人积分、订单、提货码、报名记录、证书；遇到此类提问统一引导用户直接问「我的积分/我的订单/我的活动/我的证书」（勿说「请查看上方查询结果」）。
+                5. 问候/感谢直接友好回复即可。""";
+        if (memory != null && memory.hasSummary()) {
+            return basePrompt + "\n\n【历史摘要（仅辅助指代理解，勿作新事实）】：\n" + memory.summary();
+        }
+        return basePrompt;
+    }
+
+    static boolean requiresLiveCatalogOrActionTool(String question) {
+        if (!StringUtils.hasText(question)) {
+            return false;
+        }
+        String normalized = question.trim().replaceAll("\\s+", "");
+        for (String marker : List.of(
+                "礼品", "商城", "商品", "奖品",
+                "帮我报名", "帮我兑换", "我要报名", "我要兑换", "给我报名", "给我兑换",
+                "哪些活动", "有什么活动", "可报名", "可以报名", "可以兑换", "有库存")) {
+            if (normalized.contains(marker)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private JSONObject maybeBuildActionConfirm(ToolExecutionRecord record) {
+        if (record == null || !"SUCCESS".equals(record.getStatus()) || !StringUtils.hasText(record.getResultFactJson())) {
+            return null;
+        }
+        try {
+            JSONObject fact = JSON.parseObject(record.getResultFactJson());
+            if (fact == null || !fact.getBooleanValue("requiresConfirmation")) {
+                return null;
+            }
+            String token = fact.getString("actionToken");
+            if (!StringUtils.hasText(token)) {
+                return null;
+            }
+            JSONObject card = new JSONObject();
+            card.put("actionToken", token);
+            card.put("actionType", fact.getString("actionType"));
+            card.put("targetId", fact.get("targetId"));
+            card.put("targetTitle", fact.getString("targetTitle"));
+            card.put("summary", fact.getString("summary"));
+            card.put("expiresInSeconds", fact.get("expiresInSeconds"));
+            card.put("details", fact.get("details"));
+            return card;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String normalizeArgsForSignature(String rawArgs) {
+        if (!StringUtils.hasText(rawArgs)) {
+            return "{}";
+        }
+        try {
+            JSONObject obj = JSON.parseObject(rawArgs);
+            return obj != null ? obj.toJSONString() : rawArgs.trim();
+        } catch (Exception e) {
+            return rawArgs.trim();
+        }
+    }
+
+    private void recordAgentLoop(int steps, int toolCalls, boolean actionPrepared) {
+        if (metricsCollector != null) {
+            metricsCollector.recordAgentLoop(steps, toolCalls, actionPrepared);
+        }
+    }
+
+    private String maybeRewriteKnowledgeToolArgs(String funcName, String argsStr, ConversationMemoryContext memory) {
+        if (!"search_platform_knowledge".equals(funcName) || queryRewriter == null || memory == null) {
+            return argsStr;
+        }
+        try {
+            JSONObject parsed = StringUtils.hasText(argsStr) ? JSON.parseObject(argsStr) : new JSONObject();
+            String keyword = parsed != null ? parsed.getString("keyword") : null;
+            if (!StringUtils.hasText(keyword) || !QueryRewriter.needsRewrite(keyword)) {
+                return argsStr;
+            }
+            String rewritten = queryRewriter.rewrite(keyword, memory);
+            if (!StringUtils.hasText(rewritten) || rewritten.equals(keyword)) {
+                return argsStr;
+            }
+            parsed.put("keyword", rewritten);
+            return parsed.toJSONString();
+        } catch (Exception e) {
+            return argsStr;
+        }
+    }
+
+    private void appendMemoryTurn(Long studentId, String conversationId, String userContent, String assistantContent) {
+        if (memoryService != null) {
+            memoryService.appendTurn(studentId, conversationId, userContent, assistantContent);
+        }
+    }
+
+    private void recordTtft(String provider, String model, long durationMs) {
+        if (metricsCollector != null) {
+            metricsCollector.recordTtft(provider, model, durationMs);
+        }
+    }
+
+    private void recordLlmDuration(String provider, String model, String round, boolean success, long durationMs) {
+        if (metricsCollector != null) {
+            metricsCollector.recordLlmDuration(provider, model, round, success, durationMs);
+        }
+    }
+
+    private void recordTokenUsage(String provider, String model, LlmTokenUsage usage) {
+        if (metricsCollector != null) {
+            metricsCollector.recordTokenUsage(provider, model, usage);
+        }
+    }
+
+    private void recordFallback(String reason) {
+        if (metricsCollector != null) {
+            metricsCollector.recordFallback(reason);
+        }
+    }
+
+    private int estimateMessageChars(List<Map<String, Object>> messages) {
+        if (messages == null) {
+            return 0;
+        }
+        int total = 0;
+        for (Map<String, Object> m : messages) {
+            Object content = m.get("content");
+            if (content != null) {
+                total += content.toString().length();
+            }
+        }
+        return total;
     }
 
     private void streamDirectText(SseEmitter emitter, String text, String source) {
@@ -548,6 +1064,10 @@ public class LlmAgentServiceImpl implements LlmAgentService {
     }
 
     private void sendChunk(SseEmitter emitter, String content, boolean finish, String source, JSONObject toolCall) {
+        sendChunk(emitter, content, finish, source, toolCall, null);
+    }
+
+    private void sendChunk(SseEmitter emitter, String content, boolean finish, String source, JSONObject toolCall, JSONObject actionConfirm) {
         try {
             JSONObject data = new JSONObject();
             data.put("content", content);
@@ -555,6 +1075,9 @@ public class LlmAgentServiceImpl implements LlmAgentService {
             data.put("source", source);
             if (toolCall != null) {
                 data.put("toolCall", toolCall);
+            }
+            if (actionConfirm != null) {
+                data.put("actionConfirm", actionConfirm);
             }
             emitter.send(SseEmitter.event()
                     .name("message")

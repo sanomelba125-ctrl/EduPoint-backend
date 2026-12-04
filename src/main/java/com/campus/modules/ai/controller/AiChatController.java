@@ -4,7 +4,12 @@ import cn.dev33.satoken.annotation.SaCheckLogin;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.campus.common.annotation.RateLimit;
 import com.campus.common.auth.AuthUtil;
+import com.campus.common.exception.BusinessException;
 import com.campus.common.result.Result;
+import com.campus.common.result.ResultCode;
+import com.campus.modules.ai.action.AiActionConfirmRequest;
+import com.campus.modules.ai.action.AiActionConfirmVO;
+import com.campus.modules.ai.action.AiPendingActionService;
 import com.campus.modules.ai.dto.AiChatRequest;
 import com.campus.modules.ai.service.AiChatService;
 import com.campus.modules.ai.service.QaKnowledgeService;
@@ -12,9 +17,11 @@ import com.campus.modules.ai.vo.AiChatMessageVO;
 import com.campus.modules.ai.vo.AiFaqVO;
 import com.campus.modules.student.entity.Student;
 import com.campus.modules.student.mapper.StudentMapper;
-import lombok.RequiredArgsConstructor;
+import jakarta.validation.Valid;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -24,17 +31,36 @@ import java.util.List;
 /**
  * AI 智能客服问答端点
  * 时序图组件: AiChatController
- * 对应设计: POST /ai/chat/stream SSE 流式协议响应，支持历史查询与清空
+ * 对应设计: POST /ai/chat/stream SSE 流式协议响应，支持历史查询、清空与 HITL 动作确认
  */
 @Slf4j
 @RestController
 @RequestMapping("/ai")
-@RequiredArgsConstructor
 public class AiChatController {
 
     private final AiChatService aiChatService;
     private final QaKnowledgeService qaKnowledgeService;
     private final StudentMapper studentMapper;
+    private final AiPendingActionService aiPendingActionService;
+
+    public AiChatController(
+            AiChatService aiChatService,
+            QaKnowledgeService qaKnowledgeService,
+            StudentMapper studentMapper) {
+        this(aiChatService, qaKnowledgeService, studentMapper, null);
+    }
+
+    @Autowired
+    public AiChatController(
+            AiChatService aiChatService,
+            QaKnowledgeService qaKnowledgeService,
+            StudentMapper studentMapper,
+            @Nullable AiPendingActionService aiPendingActionService) {
+        this.aiChatService = aiChatService;
+        this.qaKnowledgeService = qaKnowledgeService;
+        this.studentMapper = studentMapper;
+        this.aiPendingActionService = aiPendingActionService;
+    }
 
     /**
      * AI 对话流式接口 (POST 方式，支持携带长文本及会话标识)
@@ -107,6 +133,30 @@ public class AiChatController {
     public Result<List<AiFaqVO>> getRecommendedFaqs(@RequestParam(defaultValue = "6") int limit) {
         List<AiFaqVO> list = qaKnowledgeService.getRecommendedFaqs(limit);
         return Result.success(list);
+    }
+
+    /**
+     * AI 待确认写操作（活动报名 / 礼品兑换）人类在环二次确认端点
+     * POST /api/ai/action/confirm
+     */
+    @SaCheckLogin
+    @RateLimit(key = "rate_limit:ai:action:confirm:user", count = 10, windowMs = 60000L, limitType = RateLimit.LimitType.USER, message = "操作确认过于频繁，请稍候再试")
+    @PostMapping("/action/confirm")
+    public Result<AiActionConfirmVO> confirmAction(@Valid @RequestBody AiActionConfirmRequest request) {
+        Long studentId = AuthUtil.currentStudentIdOrNull();
+        if (studentId == null) {
+            throw new BusinessException(ResultCode.FORBIDDEN.getCode(),
+                    "仅支持已登录学生本人确认执行业务操作，管理员模拟模式不支持直接写操作");
+        }
+        if (aiPendingActionService == null) {
+            throw new BusinessException(ResultCode.ERROR.getCode(), "AI 动作确认服务暂不可用");
+        }
+        AiActionConfirmVO vo = aiPendingActionService.confirmOrCancel(
+                request.getActionToken(),
+                studentId,
+                Boolean.TRUE.equals(request.getCancel())
+        );
+        return Result.success(vo);
     }
 
     /**

@@ -1,24 +1,28 @@
 package com.campus.modules.ai.service.impl;
 
 import com.alibaba.fastjson2.JSONObject;
+import com.campus.common.util.TraceUtil;
 import com.campus.modules.ai.config.AiConfig;
 import com.campus.modules.ai.dto.AiChatRequest;
+import com.campus.modules.ai.metrics.AiMetricsCollector;
 import com.campus.modules.ai.service.AiChatService;
+import com.campus.modules.ai.service.AiConversationMemoryService;
 import com.campus.modules.ai.service.AiMessageService;
 import com.campus.modules.ai.service.LlmAgentService;
 import com.campus.modules.ai.service.QaKnowledgeService;
 import com.campus.modules.ai.util.DataDesensitizer;
+import com.campus.modules.ai.util.PromptInjectionGuard;
 import com.campus.modules.ai.vo.AiChatMessageVO;
 import com.campus.modules.system.entity.QaKnowledge;
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import jakarta.annotation.PreDestroy;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
-import com.campus.common.util.TraceUtil;
 import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -29,17 +33,42 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * AI 客服流式对话业务协调器实现
- * 职责：会话生命周期管理、敏感词脱敏、意图路由、知识库直配，调度 LlmAgentService 与 AiMessageService
+ * 职责：会话生命周期管理、敏感词脱敏、安全护栏、意图路由、知识库直配，调度 LlmAgentService 与 AiMessageService
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class AiChatServiceImpl implements AiChatService, DisposableBean {
 
     private final QaKnowledgeService qaKnowledgeService;
     private final AiConfig aiConfig;
     private final AiMessageService aiMessageService;
     private final LlmAgentService llmAgentService;
+    private final AiConversationMemoryService memoryService;
+    private final AiMetricsCollector metricsCollector;
+
+    public AiChatServiceImpl(
+            QaKnowledgeService qaKnowledgeService,
+            AiConfig aiConfig,
+            AiMessageService aiMessageService,
+            LlmAgentService llmAgentService) {
+        this(qaKnowledgeService, aiConfig, aiMessageService, llmAgentService, null, null);
+    }
+
+    @Autowired
+    public AiChatServiceImpl(
+            QaKnowledgeService qaKnowledgeService,
+            AiConfig aiConfig,
+            AiMessageService aiMessageService,
+            LlmAgentService llmAgentService,
+            @Nullable AiConversationMemoryService memoryService,
+            @Nullable AiMetricsCollector metricsCollector) {
+        this.qaKnowledgeService = qaKnowledgeService;
+        this.aiConfig = aiConfig;
+        this.aiMessageService = aiMessageService;
+        this.llmAgentService = llmAgentService;
+        this.memoryService = memoryService;
+        this.metricsCollector = metricsCollector;
+    }
 
     /** 用于流式推送的有界守护线程池，防止突发流量耗尽系统线程与内存 (F10 加固) */
     private final ThreadPoolExecutor sseExecutor = new ThreadPoolExecutor(
@@ -100,12 +129,14 @@ public class AiChatServiceImpl implements AiChatService, DisposableBean {
                     processChatStream(request, studentId, emitter);
                 } catch (Exception e) {
                     log.error("处理 AI 问答流时发生未捕获异常", e);
+                    recordRequest("error");
                     sendChunk(emitter, "\n\n【系统提示】AI 响应过程遇到异常，请稍后重试。", true, "ERROR", null);
                     sendDone(emitter);
                 }
             }));
         } catch (RejectedExecutionException e) {
             log.warn("AI 对话流线程池已满或被拒绝: {}", e.getMessage());
+            recordRequest("busy");
             sendChunk(emitter, "\n\n【系统提示】AI 助手当前访问人数较多，请稍后重试。", true, "BUSY", null);
             sendDone(emitter);
         }
@@ -131,23 +162,43 @@ public class AiChatServiceImpl implements AiChatService, DisposableBean {
         log.info("【AI 对话】收到提问: [学生ID:{}, 会话:{}] 原文字符数:{}, 脱敏后: '{}'",
                 studentId, conversationId, rawQuestion.length(), cleanQuestion);
 
+        // 1.5 输入安全护栏校验 (Prompt Injection / 越权探针 / SQL 注入)
+        PromptInjectionGuard.CheckResult guardResult = PromptInjectionGuard.check(cleanQuestion);
+        if (guardResult.blocked()) {
+            log.warn("【AI 安全护栏拦截】studentId={}, conv={}, category={}, 脱敏输入='{}'",
+                    studentId, conversationId, guardResult.category(), cleanQuestion);
+            recordGuardBlocked(guardResult.category());
+            recordRequest("security_guard");
+            aiMessageService.saveMessage(studentId, conversationId, "user", cleanQuestion, null, null);
+            String guardReply = "⚠️ " + guardResult.reason();
+            sendChunk(emitter, guardReply, true, "SECURITY_GUARD", null);
+            sendDone(emitter);
+            aiMessageService.saveMessage(studentId, conversationId, "assistant", guardReply, "SECURITY_GUARD", null);
+            return;
+        }
+
         // 持久化用户提问 (role: user)
         aiMessageService.saveMessage(studentId, conversationId, "user", cleanQuestion, null, null);
 
         // 2. 个人查询优先走本地模板，严禁将个人隐私数据发送给外部大模型
         if (isPersonalQuery(cleanQuestion)) {
+            recordRequest("personal_local");
             llmAgentService.streamLocalAgentAnswer(emitter, cleanQuestion, studentId, conversationId);
             sendDone(emitter);
             return;
         }
 
-        // 3. 检查是否为完全无需调用工具的强置信度高频官方标准问答
+        // 3. 检查是否为精确命中高频官方标准问答（例如点击推荐问题胶囊或完整原句提问；模糊/追问交给 Hybrid RAG）
         QaKnowledge hit = qaKnowledgeService.matchKnowledge(cleanQuestion);
-        if (hit != null) {
+        if (hit != null && isExactFaqShortCircuit(cleanQuestion, hit)) {
+            recordRequest("knowledge_base");
             qaKnowledgeService.incrementViewCount(hit.getId());
             streamKnowledgeAnswer(emitter, hit);
             sendDone(emitter);
             aiMessageService.saveMessage(studentId, conversationId, "assistant", "【官方知识库解答】\n\n" + hit.getAnswer(), "KNOWLEDGE_BASE", null);
+            if (memoryService != null) {
+                memoryService.appendTurn(studentId, conversationId, cleanQuestion, hit.getAnswer());
+            }
             return;
         }
 
@@ -155,13 +206,18 @@ public class AiChatServiceImpl implements AiChatService, DisposableBean {
         if (aiConfig.isEnabled()) {
             boolean llmSuccess = llmAgentService.runLlmAgentLoop(cleanQuestion, studentId, conversationId, emitter);
             if (llmSuccess) {
+                recordRequest("llm_agent");
                 sendDone(emitter);
                 return;
             }
             log.warn("外部大模型接口调用失败或网络不可达，自动无缝降级为本地智能工具引擎 (Local Agent)");
+            recordFallback("llm_agent_failed");
+        } else {
+            recordFallback("llm_disabled");
         }
 
         // 5. 本地智能工具引擎兜底 (Local Agent Fallback)
+        recordRequest("local_fallback");
         llmAgentService.streamLocalAgentAnswer(emitter, cleanQuestion, studentId, conversationId);
         sendDone(emitter);
     }
@@ -176,6 +232,18 @@ public class AiChatServiceImpl implements AiChatService, DisposableBean {
      */
     private boolean isPersonalQuery(String question) {
         return com.campus.modules.ai.service.AiIntentClassifier.isPersonalQuery(question);
+    }
+
+    private boolean isExactFaqShortCircuit(String cleanQuestion, QaKnowledge hit) {
+        if (!aiConfig.isEnabled()) {
+            return true;
+        }
+        if (hit == null || !StringUtils.hasText(hit.getQuestion()) || !StringUtils.hasText(cleanQuestion)) {
+            return false;
+        }
+        String normalizedInput = cleanQuestion.trim().toLowerCase();
+        String normalizedFaq = hit.getQuestion().trim().toLowerCase();
+        return normalizedInput.equals(normalizedFaq) || normalizedInput.contains(normalizedFaq);
     }
 
     private void streamKnowledgeAnswer(SseEmitter emitter, QaKnowledge item) {
@@ -239,10 +307,31 @@ public class AiChatServiceImpl implements AiChatService, DisposableBean {
     @Override
     public void clearChatHistory(Long studentId, String conversationId) {
         aiMessageService.clearChatHistory(studentId, conversationId);
+        if (memoryService != null) {
+            memoryService.clearMemory(studentId, conversationId);
+        }
     }
 
     @Override
     public void saveMessage(Long studentId, String conversationId, String role, String content, String source, String toolCallJson) {
         aiMessageService.saveMessage(studentId, conversationId, role, content, source, toolCallJson);
+    }
+
+    private void recordRequest(String route) {
+        if (metricsCollector != null) {
+            metricsCollector.recordRequest(route);
+        }
+    }
+
+    private void recordFallback(String reason) {
+        if (metricsCollector != null) {
+            metricsCollector.recordFallback(reason);
+        }
+    }
+
+    private void recordGuardBlocked(String category) {
+        if (metricsCollector != null) {
+            metricsCollector.recordGuardBlocked(category);
+        }
     }
 }

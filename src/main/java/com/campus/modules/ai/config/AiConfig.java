@@ -39,4 +39,42 @@ public class AiConfig {
 
     /** 单次响应最大输出 Token 数 */
     private Integer maxTokens = 4096;
+
+    /** 多轮对话记忆配置 (Redis 滑动窗口 + 溢出摘要压缩) */
+    private Memory memory = new Memory();
+
+    /** 有界多步 ReAct 循环与 HITL 二次确认配置 */
+    private Agent agent = new Agent();
+
+    /** 备用 OpenAI 兼容大模型通道配置 (主通道 429/5xx/超时 时自动 Failover) */
+    private Fallback fallback = new Fallback();
+
+    @Data
+    public static class Memory {
+        private boolean enabled = true;
+        private int windowRounds = 6;
+        private int summaryTriggerMessages = 14;
+        private int ttlMinutes = 30;
+        private int maxMessageChars = 800;
+        private int maxSummaryChars = 400;
+    }
+
+    @Data
+    public static class Agent {
+        private int maxSteps = 5;
+        private int maxToolCallsPerStep = 3;
+        private int maxTotalToolCalls = 6;
+        private int actionTokenTtlSeconds = 180;
+        private int maxContextChars = 24000;
+    }
+
+    @Data
+    public static class Fallback {
+        private boolean enabled = false;
+        private String provider = "siliconflow";
+        private String baseUrl = "https://api.siliconflow.cn/v1";
+        private String apiKey = "";
+        private String model = "Qwen/Qwen2.5-7B-Instruct";
+        private int timeoutSeconds = 45;
+    }
 }

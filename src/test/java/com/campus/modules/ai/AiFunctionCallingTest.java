@@ -329,4 +329,33 @@ class AiFunctionCallingTest {
         assertEquals("FAILED", unknownRecord.getStatus());
         assertTrue(unknownRecord.getResultFactJson().contains("未找到指定的工具能力"));
     }
+
+    @Test
+    @DisplayName("Day 1: 工具返回 success=false 时 ToolRegistry 标记 FAILED 并记录指标")
+    void testToolRegistryMarksBusinessFailureAndRecordsMetrics() {
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry meterRegistry =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        com.campus.modules.ai.metrics.AiMetricsCollector collector =
+                new com.campus.modules.ai.metrics.AiMetricsCollector(meterRegistry);
+        ToolRegistry meteredRegistry = new ToolRegistry(
+                List.of(queryPointsTool, searchKnowledgeTool), collector);
+        meteredRegistry.init();
+
+        // studentId 为 null 触发业务拒绝 (不抛异常，返回 {"success":false,"error":"..."})
+        ToolExecutionRecord failedRecord = meteredRegistry.executeTool(
+                "call_fail", "query_my_points", "{}", null);
+        assertEquals("FAILED", failedRecord.getStatus());
+        assertNotNull(failedRecord.getErrorMessage());
+        assertTrue(failedRecord.getErrorMessage().contains("登录"));
+
+        when(studentMapper.selectById(101L)).thenReturn(new Student());
+        ToolExecutionRecord successRecord = meteredRegistry.executeTool(
+                "call_ok", "query_my_points", "{\"limit\":2}", 101L);
+        assertEquals("SUCCESS", successRecord.getStatus());
+
+        assertEquals(1.0, meterRegistry.find("campus.ai.tool.calls.total")
+                .tag("tool", "query_my_points").tag("status", "FAILED").counter().count());
+        assertEquals(1.0, meterRegistry.find("campus.ai.tool.calls.total")
+                .tag("tool", "query_my_points").tag("status", "SUCCESS").counter().count());
+    }
 }

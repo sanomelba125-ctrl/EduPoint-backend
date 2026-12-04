@@ -6,6 +6,7 @@ import com.campus.modules.ai.client.dto.LlmChatRequest;
 import com.campus.modules.ai.client.dto.LlmChatResponse;
 import com.campus.modules.ai.client.dto.LlmStreamConsumer;
 import com.campus.modules.ai.client.impl.DeepSeekLlmClient;
+import com.campus.modules.ai.client.impl.FallbackOpenAiLlmClient;
 import com.campus.modules.ai.client.impl.LocalMockLlmClient;
 import com.campus.modules.ai.client.impl.QwenLlmClient;
 import com.campus.modules.ai.client.impl.SenseNovaLlmClient;
@@ -128,5 +129,50 @@ class LlmClientFactoryTest {
 
         assertTrue(completed.get());
         assertTrue(output.toString().contains("小智"));
+    }
+
+    @Test
+    @DisplayName("Stage 4.5: 默认关闭备用通道；开启后 getFailoverClient 生效且不污染主注册列表")
+    void testFailoverClientRegistrationAndModelResolution() {
+        assertTrue(factory.getFailoverClient().isEmpty(), "默认 fallback.enabled=false 时应返回空");
+
+        AiConfig cfgWithFallback = new AiConfig();
+        cfgWithFallback.setEnabled(true);
+        cfgWithFallback.setProvider("sensenova");
+        cfgWithFallback.setApiKey("primary-key");
+        cfgWithFallback.setModel("SenseNova-6.8-Flash-Lite");
+        cfgWithFallback.getFallback().setEnabled(true);
+        cfgWithFallback.getFallback().setProvider("siliconflow");
+        cfgWithFallback.getFallback().setBaseUrl("https://api.siliconflow.cn/v1");
+        cfgWithFallback.getFallback().setApiKey("fallback-key");
+        cfgWithFallback.getFallback().setModel("Qwen/Qwen2.5-7B-Instruct");
+
+        TestableFallbackClient fbClient = new TestableFallbackClient(cfgWithFallback);
+        LlmClientFactory factoryWithFb = new LlmClientFactory(cfgWithFallback, List.of(
+                new SenseNovaLlmClient(cfgWithFallback),
+                new QwenLlmClient(cfgWithFallback),
+                new DeepSeekLlmClient(cfgWithFallback),
+                localMockClient,
+                fbClient
+        ));
+
+        assertEquals(4, factoryWithFb.getRegisteredProviders().size(), "备用客户端不应覆盖或污染主提供商集合");
+        assertTrue(factoryWithFb.getFailoverClient().isPresent());
+        assertEquals("siliconflow", factoryWithFb.getFailoverClient().get().getProvider());
+        assertEquals("Qwen/Qwen2.5-7B-Instruct", factoryWithFb.resolveModelName(fbClient));
+
+        LlmChatRequest reqWithPrimaryModel = LlmChatRequest.of("SenseNova-6.8-Flash-Lite", List.of(), null);
+        assertEquals("Qwen/Qwen2.5-7B-Instruct", fbClient.exposedEffectiveModel(reqWithPrimaryModel),
+                "备用客户端必须忽略请求中的主模型代号，严格使用自身配置的 fallback.model");
+    }
+
+    private static class TestableFallbackClient extends FallbackOpenAiLlmClient {
+        TestableFallbackClient(AiConfig aiConfig) {
+            super(aiConfig);
+        }
+
+        String exposedEffectiveModel(LlmChatRequest request) {
+            return super.getEffectiveModel(request);
+        }
     }
 }

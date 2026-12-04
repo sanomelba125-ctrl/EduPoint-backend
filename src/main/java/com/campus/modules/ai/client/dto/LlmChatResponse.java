@@ -11,14 +11,23 @@ public record LlmChatResponse(
         String content,
         List<Map<String, Object>> toolCalls,
         String rawBody,
-        boolean success
+        boolean success,
+        LlmTokenUsage usage
 ) {
+    public LlmChatResponse(int statusCode, String content, List<Map<String, Object>> toolCalls, String rawBody, boolean success) {
+        this(statusCode, content, toolCalls, rawBody, success, null);
+    }
+
     public static LlmChatResponse success(String content, List<Map<String, Object>> toolCalls, String rawBody) {
-        return new LlmChatResponse(200, content, toolCalls, rawBody, true);
+        return new LlmChatResponse(200, content, toolCalls, rawBody, true, null);
+    }
+
+    public static LlmChatResponse success(String content, List<Map<String, Object>> toolCalls, String rawBody, LlmTokenUsage usage) {
+        return new LlmChatResponse(200, content, toolCalls, rawBody, true, usage);
     }
 
     public static LlmChatResponse failure(int statusCode, String rawBody) {
-        return new LlmChatResponse(statusCode, null, null, rawBody, false);
+        return new LlmChatResponse(statusCode, null, null, rawBody, false, null);
     }
 
     public boolean hasToolCalls() {

@@ -212,4 +212,23 @@ class AiIntentClassifierTest {
                 AiIntentClassifier.detectPersonalIntent("帮我分享到朋友圈"),
                 "「分享」不能被当成积分意图");
     }
+
+    @Test
+    @DisplayName("Day 3: 帮我报名/帮我兑换等写操作代办请求必须路由至 ReAct Agent 而非个人只读台账")
+    void actionRequestsMustNotRouteToLocalReadOnlyLedger() {
+        String[] actionRequests = {
+                "帮我报名科技创新大赛",
+                "帮我兑换校园定制保温杯",
+                "我要报名志愿活动",
+                "给我兑换文创笔记本"
+        };
+        for (String req : actionRequests) {
+            assertFalse(AiIntentClassifier.isPersonalQuery(req),
+                    "「" + req + "」属于写操作代办请求，必须交给 ReAct Agent + HITL 确认卡片");
+            assertTrue(AiIntentClassifier.isActionRequest(req),
+                    "「" + req + "」必须被识别为写操作意图，便于 LOCAL_AGENT 给出自助指引");
+        }
+        assertFalse(AiIntentClassifier.isActionRequest("我的积分"));
+        assertFalse(AiIntentClassifier.isActionRequest("活动报名时间"));
+    }
 }

@@ -72,6 +72,14 @@ public final class AiIntentClassifier {
             "想参加", "想报名", "想兑换", "想了解", "想咨询", "想买");
 
     /**
+     * 写操作意图（「帮我报名」「帮我兑换」）：需要走 ReAct Agent + HITL 确认卡片，
+     * 必须压在 SELF_ACTION 之前判定，否则会被「我...报名/兑换」吞进本地只读模板。
+     */
+    private static final List<String> ACTION_REQUEST = List.of(
+            "帮我报名", "帮我兑换", "帮我预约", "给我报名", "给我兑换",
+            "我要报名", "我要兑换", "我要参加", "报名这个", "兑换这个", "报名该", "兑换该");
+
+    /**
      * 显式所有格标记。
      *
      * <p>单字「我」不在这里，改由 {@link #SELF_ACTION} 用「我 + 动作/对象」正则覆盖——
@@ -167,6 +175,16 @@ public final class AiIntentClassifier {
     }
 
     /**
+     * 是否属于「帮我报名 / 帮我兑换」等写操作请求（走 ReAct + HITL，不应被本地知识库当作 FAQ 误答）。
+     */
+    public static boolean isActionRequest(String question) {
+        if (!StringUtils.hasText(question)) {
+            return false;
+        }
+        return containsAny(normalize(question), ACTION_REQUEST);
+    }
+
+    /**
      * 是否在问「我自己的」业务数据。
      *
      * <p>true 时调用方必须走本地工具，禁止把问题交给外部大模型。</p>
@@ -183,8 +201,8 @@ public final class AiIntentClassifier {
             return false;
         }
 
-        // 1~3. 规则咨询 / 开放疑问 / 求建议：都问不到「我的」数据上
-        if (isHowTo(q) || containsAny(q, OPEN_QUESTION) || containsAny(q, ADVISORY)) {
+        // 1~3. 规则咨询 / 开放疑问 / 求建议 / 写操作代办：都不走个人只读台账模板
+        if (isHowTo(q) || containsAny(q, OPEN_QUESTION) || containsAny(q, ADVISORY) || containsAny(q, ACTION_REQUEST)) {
             return false;
         }
 

@@ -8,13 +8,15 @@ import com.campus.common.exception.BusinessException;
 import com.campus.common.result.ResultCode;
 import com.campus.modules.ai.dto.QaKnowledgeDTO;
 import com.campus.modules.ai.dto.QaKnowledgePageQuery;
+import com.campus.modules.ai.rag.KnowledgeIndexService;
 import com.campus.modules.ai.service.QaKnowledgeService;
 import com.campus.modules.ai.vo.AiFaqVO;
 import com.campus.modules.system.entity.QaKnowledge;
 import com.campus.modules.system.mapper.QaKnowledgeMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.BeanUtils;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -26,9 +28,19 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class QaKnowledgeServiceImpl extends ServiceImpl<QaKnowledgeMapper, QaKnowledge>
         implements QaKnowledgeService {
+
+    private final KnowledgeIndexService knowledgeIndexService;
+
+    public QaKnowledgeServiceImpl() {
+        this(null);
+    }
+
+    @Autowired
+    public QaKnowledgeServiceImpl(@Nullable KnowledgeIndexService knowledgeIndexService) {
+        this.knowledgeIndexService = knowledgeIndexService;
+    }
 
     @Override
     public QaKnowledge matchKnowledge(String question) {
@@ -172,7 +184,11 @@ public class QaKnowledgeServiceImpl extends ServiceImpl<QaKnowledgeMapper, QaKno
             entity.setViewCount(0);
         }
         entity.setDeleted(0);
-        return this.save(entity);
+        boolean saved = this.save(entity);
+        if (saved) {
+            syncIndexAsync(entity);
+        }
+        return saved;
     }
 
     @Override
@@ -187,7 +203,14 @@ public class QaKnowledgeServiceImpl extends ServiceImpl<QaKnowledgeMapper, QaKno
 
         QaKnowledge entity = new QaKnowledge();
         BeanUtils.copyProperties(dto, entity);
-        return this.updateById(entity);
+        boolean updated = this.updateById(entity);
+        if (updated) {
+            QaKnowledge latest = this.getById(dto.getId());
+            if (latest != null) {
+                syncIndexAsync(latest);
+            }
+        }
+        return updated;
     }
 
     @Override
@@ -195,7 +218,11 @@ public class QaKnowledgeServiceImpl extends ServiceImpl<QaKnowledgeMapper, QaKno
         if (id == null) {
             throw new BusinessException(ResultCode.BAD_REQUEST.getCode(), "ID不能为空");
         }
-        return this.removeById(id);
+        boolean deleted = this.removeById(id);
+        if (deleted && knowledgeIndexService != null) {
+            knowledgeIndexService.deleteKnowledgeIndex(id);
+        }
+        return deleted;
     }
 
     @Override
@@ -208,6 +235,19 @@ public class QaKnowledgeServiceImpl extends ServiceImpl<QaKnowledgeMapper, QaKno
             throw new BusinessException(ResultCode.NOT_FOUND.getCode(), "知识库条目不存在");
         }
         item.setStatus(status == 1 ? 1 : 0);
-        return this.updateById(item);
+        boolean updated = this.updateById(item);
+        if (updated && knowledgeIndexService != null) {
+            knowledgeIndexService.updateKnowledgeStatus(id, item.getStatus());
+            if (Integer.valueOf(1).equals(item.getStatus())) {
+                syncIndexAsync(item);
+            }
+        }
+        return updated;
+    }
+
+    private void syncIndexAsync(QaKnowledge knowledge) {
+        if (knowledgeIndexService != null && knowledge != null) {
+            knowledgeIndexService.syncKnowledgeAsync(knowledge);
+        }
     }
 }

@@ -15,6 +15,12 @@ public interface LlmStreamConsumer {
     void onChunk(String deltaText, boolean finish);
 
     /**
+     * 接收模型返回的 Token 用量 (默认空实现，保持向后兼容)
+     */
+    default void onUsage(LlmTokenUsage usage) {
+    }
+
+    /**
      * 异常回调 (默认空实现)
      */
     default void onError(Throwable throwable) {

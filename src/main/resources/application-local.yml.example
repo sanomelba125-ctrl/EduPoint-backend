@@ -40,6 +40,33 @@ ai:
     timeout-seconds: 60
     reasoning-effort: none
     max-tokens: 4096
+    fallback:
+      enabled: ${AI_LLM_FALLBACK_ENABLED:false}
+      provider: ${AI_LLM_FALLBACK_PROVIDER:siliconflow}
+      base-url: ${AI_LLM_FALLBACK_BASE_URL:https://api.siliconflow.cn/v1}
+      api-key: ${AI_LLM_FALLBACK_API_KEY:${SILICONFLOW_API_KEY:your-siliconflow-api-key}}
+      model: ${AI_LLM_FALLBACK_MODEL:Qwen/Qwen2.5-7B-Instruct}
+      timeout-seconds: ${AI_LLM_FALLBACK_TIMEOUT_SECONDS:45}
+  rag:
+    enabled: true
+    embedding:
+      enabled: true
+      base-url: https://api.siliconflow.cn/v1
+      api-key: ${SILICONFLOW_API_KEY:your-siliconflow-api-key}
+      model: BAAI/bge-m3
+      timeout-seconds: 30
+    rerank:
+      enabled: true
+      base-url: https://api.siliconflow.cn/v1
+      api-key: ${SILICONFLOW_API_KEY:your-siliconflow-api-key}
+      model: BAAI/bge-reranker-v2-m3
+      timeout-seconds: 30
+      top-n: 3
+      min-score: 0.35
+  mcp:
+    enabled: true
+    auth-token: ${AI_MCP_TOKEN:}
+    allow-localhost-without-token: true
 
 # 本地数据库私有覆盖 (按需取消注释)：
 # spring:

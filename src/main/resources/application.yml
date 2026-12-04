@@ -85,6 +85,58 @@ ai:
     timeout-seconds: 60
     reasoning-effort: ${AI_LLM_REASONING_EFFORT:none} # 客服模式设为 none 关闭思考以秒级响应；可选 low/medium/high
     max-tokens: 4096
+    memory:
+      enabled: ${AI_LLM_MEMORY_ENABLED:true}
+      window-rounds: 6 # 热窗口保留最近 6 轮 (12 条消息)
+      summary-trigger-messages: 14 # 达到 14 条消息时异步压缩溢出历史为滚动摘要
+      ttl-minutes: 30
+      max-message-chars: 800
+      max-summary-chars: 400
+    agent:
+      max-steps: ${AI_AGENT_MAX_STEPS:5}
+      max-tool-calls-per-step: ${AI_AGENT_MAX_TOOL_CALLS_PER_STEP:3}
+      max-total-tool-calls: ${AI_AGENT_MAX_TOTAL_TOOL_CALLS:6}
+      action-token-ttl-seconds: ${AI_AGENT_ACTION_TOKEN_TTL_SECONDS:180}
+      max-context-chars: ${AI_AGENT_MAX_CONTEXT_CHARS:24000}
+    fallback:
+      enabled: ${AI_LLM_FALLBACK_ENABLED:false}
+      provider: ${AI_LLM_FALLBACK_PROVIDER:siliconflow}
+      base-url: ${AI_LLM_FALLBACK_BASE_URL:https://api.siliconflow.cn/v1}
+      api-key: ${AI_LLM_FALLBACK_API_KEY:${SILICONFLOW_API_KEY:}}
+      model: ${AI_LLM_FALLBACK_MODEL:Qwen/Qwen2.5-7B-Instruct}
+      timeout-seconds: ${AI_LLM_FALLBACK_TIMEOUT_SECONDS:45}
+  rag:
+    enabled: ${AI_RAG_ENABLED:true}
+    chunk-size: ${AI_RAG_CHUNK_SIZE:400}
+    chunk-overlap: ${AI_RAG_CHUNK_OVERLAP:60}
+    vector-top-k: ${AI_RAG_VECTOR_TOP_K:10}
+    sparse-top-k: ${AI_RAG_SPARSE_TOP_K:10}
+    rrf-k: ${AI_RAG_RRF_K:60}
+    rrf-top-k: ${AI_RAG_RRF_TOP_K:6}
+    rewrite-enabled: ${AI_RAG_REWRITE_ENABLED:true}
+    vector-cache-ttl-minutes: ${AI_RAG_VECTOR_CACHE_TTL_MINUTES:10}
+    auto-warmup-on-startup: ${AI_RAG_AUTO_WARMUP:true}
+    embedding:
+      enabled: ${AI_RAG_EMBEDDING_ENABLED:true}
+      base-url: ${AI_RAG_EMBEDDING_BASE_URL:https://api.siliconflow.cn/v1}
+      api-key: ${SILICONFLOW_API_KEY:${AI_RAG_EMBEDDING_API_KEY:}}
+      model: ${AI_RAG_EMBEDDING_MODEL:BAAI/bge-m3}
+      timeout-seconds: 30
+    rerank:
+      enabled: ${AI_RAG_RERANK_ENABLED:true}
+      base-url: ${AI_RAG_RERANK_BASE_URL:https://api.siliconflow.cn/v1}
+      api-key: ${SILICONFLOW_API_KEY:${AI_RAG_RERANK_API_KEY:}}
+      model: ${AI_RAG_RERANK_MODEL:BAAI/bge-reranker-v2-m3}
+      timeout-seconds: 30
+      top-n: 3
+      min-score: 0.35
+  mcp:
+    enabled: ${AI_MCP_ENABLED:true}
+    auth-token: ${AI_MCP_TOKEN:}
+    allow-localhost-without-token: ${AI_MCP_ALLOW_LOCALHOST_WITHOUT_TOKEN:true}
+    server-name: ${AI_MCP_SERVER_NAME:edupoint-campus-mcp}
+    server-version: ${AI_MCP_SERVER_VERSION:1.0.0}
+    protocol-version: ${AI_MCP_PROTOCOL_VERSION:2024-11-05}
 
 # Spring Boot Actuator 生产级可观测性与 Prometheus 指标配置 (P3-1)
 management:

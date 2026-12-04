@@ -3,24 +3,40 @@ package com.campus.modules.ai.agent.tool;
 import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.campus.modules.ai.rag.HybridRagService;
+import com.campus.modules.ai.rag.model.RagChunkCandidate;
+import com.campus.modules.ai.rag.model.RagSearchResult;
 import com.campus.modules.ai.service.QaKnowledgeService;
 import com.campus.modules.system.entity.QaKnowledge;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
 import java.util.List;
 
 /**
- * 工具 5: 从官方知识库中检索打卡、积分、选拔与评奖规则解答
+ * 工具 5: 从官方知识库中检索打卡、积分、选拔与评奖规则解答（支持 Hybrid RAG 混合检索与精排）
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class SearchKnowledgeTool implements AiTool {
 
     private final QaKnowledgeService qaKnowledgeService;
+    private final HybridRagService hybridRagService;
+
+    public SearchKnowledgeTool(QaKnowledgeService qaKnowledgeService) {
+        this(qaKnowledgeService, null);
+    }
+
+    @Autowired
+    public SearchKnowledgeTool(
+            QaKnowledgeService qaKnowledgeService,
+            @Nullable HybridRagService hybridRagService) {
+        this.qaKnowledgeService = qaKnowledgeService;
+        this.hybridRagService = hybridRagService;
+    }
 
     @Override
     public String getName() {
@@ -45,12 +61,12 @@ public class SearchKnowledgeTool implements AiTool {
 
         JSONObject keywordProp = new JSONObject();
         keywordProp.put("type", "string");
-        keywordProp.put("description", "检索关键词或问题描述，例如：打卡失败、积分规则、提货流程、候补排队");
+        keywordProp.put("description", "检索关键词或问题");
         properties.put("keyword", keywordProp);
 
         JSONObject categoryProp = new JSONObject();
         categoryProp.put("type", "string");
-        categoryProp.put("description", "分类过滤：SCORE(积分说明), ACTIVITY(活动打卡), GIFT(礼品兑换), RULE(平台规则), OTHER(其他)");
+        categoryProp.put("description", "可选分类");
         JSONArray catEnum = new JSONArray();
         catEnum.add("SCORE");
         catEnum.add("ACTIVITY");
@@ -82,7 +98,7 @@ public class SearchKnowledgeTool implements AiTool {
     @Override
     public String execute(Long studentId, JSONObject arguments) {
         String rawKeyword = arguments != null ? arguments.getString("keyword") : "";
-        final String keyword = (rawKeyword != null && rawKeyword.length() > 50) ? rawKeyword.substring(0, 50) : rawKeyword;
+        final String keyword = (rawKeyword != null && rawKeyword.length() > 120) ? rawKeyword.substring(0, 120) : rawKeyword;
         String category = arguments != null ? arguments.getString("category") : null;
 
         if (!StringUtils.hasText(keyword)) {
@@ -90,6 +106,25 @@ public class SearchKnowledgeTool implements AiTool {
         }
 
         try {
+            if (hybridRagService != null && hybridRagService.isAvailable()) {
+                RagSearchResult ragResult = hybridRagService.retrieve(keyword, category, null);
+                if (ragResult.refused()) {
+                    JSONObject refusedResult = new JSONObject();
+                    refusedResult.put("keyword", keyword);
+                    refusedResult.put("matchedFaqs", new JSONArray());
+                    refusedResult.put("matchedCount", 0);
+                    refusedResult.put("refused", true);
+                    refusedResult.put("retrievalStrategy", ragResult.strategy());
+                    refusedResult.put("topScore", roundScore(ragResult.topScore()));
+                    refusedResult.put("degraded", ragResult.degraded());
+                    refusedResult.put("refusalHint", "知识库中未检索到与该问题高相关度的官方依据，请明确告知用户暂无相关官方规则说明，严禁凭空编造。");
+                    return AiToolResults.ok(refusedResult);
+                }
+                if (ragResult.hasHits()) {
+                    return AiToolResults.ok(buildRagResultJson(keyword, ragResult));
+                }
+            }
+
             LambdaQueryWrapper<QaKnowledge> wrapper = new LambdaQueryWrapper<QaKnowledge>()
                     .eq(QaKnowledge::getStatus, 1)
                     .eq(QaKnowledge::getDeleted, 0)
@@ -113,6 +148,8 @@ public class SearchKnowledgeTool implements AiTool {
 
             JSONObject result = new JSONObject();
             result.put("keyword", keyword);
+            result.put("retrievalStrategy", "LEGACY_SQL_MATCH");
+            result.put("refused", false);
 
             JSONArray items = new JSONArray();
             if (list != null) {
@@ -133,5 +170,56 @@ public class SearchKnowledgeTool implements AiTool {
             log.error("执行 SearchKnowledgeTool 异常: keyword={}", keyword, e);
             return AiToolResults.error("检索知识库服务出现异常: " + e.getMessage());
         }
+    }
+
+    private JSONObject buildRagResultJson(String keyword, RagSearchResult ragResult) {
+        JSONObject result = new JSONObject();
+        result.put("keyword", keyword);
+        result.put("rewrittenQuery", ragResult.rewrittenQuery());
+        result.put("retrievalStrategy", ragResult.strategy());
+        result.put("topScore", roundScore(ragResult.topScore()));
+        result.put("degraded", ragResult.degraded());
+        result.put("refused", false);
+
+        JSONArray items = new JSONArray();
+        JSONArray citations = new JSONArray();
+        List<RagChunkCandidate> hits = ragResult.hits();
+        for (int i = 0; i < hits.size(); i++) {
+            RagChunkCandidate hit = hits.get(i);
+            int citationIndex = i + 1;
+
+            JSONObject item = new JSONObject();
+            item.put("citationIndex", citationIndex);
+            item.put("id", hit.knowledgeId());
+            item.put("chunkId", hit.chunkId());
+            item.put("category", hit.category());
+            item.put("question", hit.title());
+            item.put("heading", hit.heading());
+            item.put("officialAnswer", hit.content());
+            item.put("score", roundScore(hit.effectiveScore()));
+            item.put("vectorScore", roundScore(hit.vectorScore()));
+            item.put("sparseScore", roundScore(hit.sparseScore()));
+            item.put("rrfScore", roundScore(hit.rrfScore()));
+            if (hit.rerankScore() != null) {
+                item.put("rerankScore", roundScore(hit.rerankScore()));
+            }
+            items.add(item);
+
+            JSONObject cite = new JSONObject();
+            cite.put("index", citationIndex);
+            cite.put("knowledgeId", hit.knowledgeId());
+            cite.put("title", hit.title());
+            cite.put("heading", hit.heading());
+            citations.add(cite);
+        }
+
+        result.put("matchedFaqs", items);
+        result.put("citations", citations);
+        result.put("matchedCount", items.size());
+        return result;
+    }
+
+    private double roundScore(double score) {
+        return Math.round(score * 10000.0) / 10000.0;
     }
 }

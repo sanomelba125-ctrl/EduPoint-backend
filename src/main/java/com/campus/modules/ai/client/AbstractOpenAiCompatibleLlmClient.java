@@ -6,6 +6,7 @@ import com.alibaba.fastjson2.JSONObject;
 import com.campus.modules.ai.client.dto.LlmChatRequest;
 import com.campus.modules.ai.client.dto.LlmChatResponse;
 import com.campus.modules.ai.client.dto.LlmStreamConsumer;
+import com.campus.modules.ai.client.dto.LlmTokenUsage;
 import com.campus.modules.ai.config.AiConfig;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.util.StringUtils;
@@ -16,6 +17,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -64,6 +66,10 @@ public abstract class AbstractOpenAiCompatibleLlmClient implements LlmClient {
         return aiConfig.getApiKey() != null ? aiConfig.getApiKey().trim() : "";
     }
 
+    protected int getEffectiveTimeoutSeconds() {
+        return Math.max(1, aiConfig.getTimeoutSeconds());
+    }
+
     @Override
     public boolean isAvailable() {
         return aiConfig.isEnabled() && StringUtils.hasText(getEffectiveApiKey());
@@ -87,7 +93,7 @@ public abstract class AbstractOpenAiCompatibleLlmClient implements LlmClient {
 
         HttpRequest httpRequest = HttpRequest.newBuilder()
                 .uri(URI.create(endpoint))
-                .timeout(Duration.ofSeconds(aiConfig.getTimeoutSeconds()))
+                .timeout(Duration.ofSeconds(getEffectiveTimeoutSeconds()))
                 .header("Content-Type", "application/json")
                 .header("Authorization", "Bearer " + getEffectiveApiKey())
                 .POST(HttpRequest.BodyPublishers.ofString(body.toJSONString(), StandardCharsets.UTF_8))
@@ -97,6 +103,8 @@ public abstract class AbstractOpenAiCompatibleLlmClient implements LlmClient {
             HttpResponse<String> resp;
             try {
                 resp = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            } catch (HttpTimeoutException timeoutEx) {
+                throw timeoutEx;
             } catch (Exception ex) {
                 log.warn("[{}] Round 1 握手首次连接异常，尝试快速重试: {}", getProvider(), ex.getMessage());
                 resp = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
@@ -129,7 +137,11 @@ public abstract class AbstractOpenAiCompatibleLlmClient implements LlmClient {
                 }
             }
 
-            return LlmChatResponse.success(directContent, toolCalls, resp.body());
+            LlmTokenUsage usage = parseTokenUsage(respJson.getJSONObject("usage"));
+            return LlmChatResponse.success(directContent, toolCalls, resp.body(), usage);
+        } catch (HttpTimeoutException timeoutEx) {
+            log.warn("[{}] Round 1 同步对话请求超时: {}", getProvider(), timeoutEx.getMessage());
+            return LlmChatResponse.failure(504, timeoutEx.getMessage());
         } catch (Exception e) {
             log.error("[{}] Round 1 同步对话执行异常: {}", getProvider(), e.getMessage(), e);
             return LlmChatResponse.failure(500, e.getMessage());
@@ -143,7 +155,7 @@ public abstract class AbstractOpenAiCompatibleLlmClient implements LlmClient {
 
         HttpRequest httpRequest = HttpRequest.newBuilder()
                 .uri(URI.create(endpoint))
-                .timeout(Duration.ofSeconds(aiConfig.getTimeoutSeconds()))
+                .timeout(Duration.ofSeconds(getEffectiveTimeoutSeconds()))
                 .header("Content-Type", "application/json")
                 .header("Authorization", "Bearer " + getEffectiveApiKey())
                 .POST(HttpRequest.BodyPublishers.ofString(body.toJSONString(), StandardCharsets.UTF_8))
@@ -153,13 +165,23 @@ public abstract class AbstractOpenAiCompatibleLlmClient implements LlmClient {
             HttpResponse<java.io.InputStream> resp;
             try {
                 resp = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofInputStream());
+            } catch (HttpTimeoutException timeoutEx) {
+                throw timeoutEx;
             } catch (Exception ex) {
                 log.warn("[{}] Round 2 流式连接首次异常，快速重试: {}", getProvider(), ex.getMessage());
                 resp = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofInputStream());
             }
 
             if (resp.statusCode() != 200) {
-                log.warn("[{}] Round 2 返回非200状态: status={}", getProvider(), resp.statusCode());
+                String errorSnippet = "";
+                try (java.io.InputStream errBody = resp.body()) {
+                    if (errBody != null) {
+                        byte[] bytes = errBody.readNBytes(1024);
+                        errorSnippet = new String(bytes, StandardCharsets.UTF_8);
+                    }
+                } catch (Exception ignored) {
+                }
+                log.warn("[{}] Round 2 返回非200状态: status={}, body={}", getProvider(), resp.statusCode(), errorSnippet);
                 consumer.onError(new RuntimeException("LLM stream returned HTTP " + resp.statusCode()));
                 return;
             }
@@ -179,13 +201,19 @@ public abstract class AbstractOpenAiCompatibleLlmClient implements LlmClient {
                         String jsonStr = line.substring(5).trim();
                         try {
                             JSONObject obj = JSON.parseObject(jsonStr);
-                            JSONArray cList = obj.getJSONArray("choices");
-                            if (cList != null && !cList.isEmpty()) {
-                                JSONObject delta = cList.getJSONObject(0).getJSONObject("delta");
-                                if (delta != null && delta.containsKey("content")) {
-                                    String text = delta.getString("content");
-                                    if (StringUtils.hasText(text)) {
-                                        consumer.onChunk(text, false);
+                            if (obj != null) {
+                                LlmTokenUsage usage = parseTokenUsage(obj.getJSONObject("usage"));
+                                if (usage != null) {
+                                    consumer.onUsage(usage);
+                                }
+                                JSONArray cList = obj.getJSONArray("choices");
+                                if (cList != null && !cList.isEmpty()) {
+                                    JSONObject delta = cList.getJSONObject(0).getJSONObject("delta");
+                                    if (delta != null && delta.containsKey("content")) {
+                                        String text = delta.getString("content");
+                                        if (StringUtils.hasText(text)) {
+                                            consumer.onChunk(text, false);
+                                        }
                                     }
                                 }
                             }
@@ -221,5 +249,18 @@ public abstract class AbstractOpenAiCompatibleLlmClient implements LlmClient {
             body.put("tool_choice", request.toolChoice() != null ? request.toolChoice() : "auto");
         }
         return body;
+    }
+
+    protected LlmTokenUsage parseTokenUsage(JSONObject usageObj) {
+        if (usageObj == null || usageObj.isEmpty()) {
+            return null;
+        }
+        int promptTokens = usageObj.getIntValue("prompt_tokens", 0);
+        int completionTokens = usageObj.getIntValue("completion_tokens", 0);
+        int totalTokens = usageObj.getIntValue("total_tokens", 0);
+        if (promptTokens <= 0 && completionTokens <= 0 && totalTokens <= 0) {
+            return null;
+        }
+        return LlmTokenUsage.actual(promptTokens, completionTokens, totalTokens);
     }
 }
