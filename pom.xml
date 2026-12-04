@@ -30,6 +30,7 @@
         <zxing.version>3.5.3</zxing.version>
         <knife4j.version>4.5.0</knife4j.version>
         <p6spy.version>1.9.0</p6spy.version>
+        <surefire.excludedGroups>eval</surefire.excludedGroups>
     </properties>
 
     <dependencies>
@@ -238,6 +239,7 @@
                 <artifactId>maven-surefire-plugin</artifactId>
                 <configuration>
                     <argLine>@{argLine}</argLine>
+                    <excludedGroups>${surefire.excludedGroups}</excludedGroups>
                 </configuration>
             </plugin>
             <!-- Spotless 代码格式统一与质量门禁插件 (一键格式化: mvn spotless:apply) -->
